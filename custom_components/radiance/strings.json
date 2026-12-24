@@ -1,0 +1,219 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Radiance",
+        "description": "Enter the URL of your Radiance inference server.",
+        "data": {
+          "url": "Server URL",
+          "api_key": "API key (optional)",
+          "verify_ssl": "Verify SSL certificate",
+          "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Radiance",
+        "description": "The API key for your Radiance server was rejected.",
+        "data": {
+          "api_key": "API key"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Radiance",
+        "data": {
+          "url": "Server URL",
+          "api_key": "API key (optional)",
+          "verify_ssl": "Verify SSL certificate",
+          "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the Radiance server.",
+      "invalid_auth": "Invalid API key.",
+      "invalid_url": "Invalid URL. Use http://<host>:<port> or https://<host>.",
+      "not_radiance": "The server responded, but it does not appear to be Radiance.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Radiance server is already configured.",
+      "reauth_successful": "Reauthentication succeeded.",
+      "reconfigure_successful": "Reconfiguration succeeded."
+    }
+  },
+  "config_subentries": {
+    "conversation": {
+      "entry_type": "Conversation agent",
+      "initiate_flow": {
+        "user": "Add conversation agent",
+        "reconfigure": "Reconfigure conversation agent"
+      },
+      "step": {
+        "init": {
+          "title": "Radiance Conversation Agent",
+          "data": {
+            "name": "Name",
+            "model": "Model",
+            "prompt": "Instructions",
+            "llm_hass_api": "Control Home Assistant",
+            "max_tokens": "Max output tokens (0 = server default)",
+            "max_history": "Max history messages",
+            "temperature": "Temperature",
+            "top_p": "Top P",
+            "thinking_mode": "Thinking / reasoning mode",
+            "reasoning_effort": "Reasoning effort",
+            "reasoning_max_tokens": "Max thinking tokens (0 = unlimited)",
+            "parallel_tool_calls": "Allow parallel tool calls",
+            "send_session_id": "Send conversation session ID",
+            "prewarm_mode": "Prefix-cache pre-warming"
+          }
+        }
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
+        "cannot_connect": "Unable to fetch models from Radiance.",
+        "reconfigure_successful": "Conversation agent updated."
+      }
+    },
+    "ai_task_data": {
+      "entry_type": "AI Task",
+      "initiate_flow": {
+        "user": "Add AI Task",
+        "reconfigure": "Reconfigure AI Task"
+      },
+      "step": {
+        "init": {
+          "title": "Radiance AI Task",
+          "data": {
+            "name": "Name",
+            "chat_model": "Text / Vision model",
+            "image_model": "Image generation model (optional)",
+            "image_size": "Default image size (auto or WIDTHxHEIGHT)",
+            "image_steps": "Inference steps (0 = model default)",
+            "image_guidance": "Guidance scale",
+            "llm_hass_api": "Home Assistant tools",
+            "max_tokens": "Max output tokens (0 = server default)",
+            "temperature": "Temperature",
+            "thinking_mode": "Thinking / reasoning mode",
+            "reasoning_effort": "Reasoning effort"
+          }
+        }
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
+        "cannot_connect": "Unable to fetch models from Radiance.",
+        "reconfigure_successful": "AI Task updated."
+      }
+    },
+    "ai_task_evaluate": {
+      "entry_type": "Decision / Evaluation",
+      "initiate_flow": {
+        "user": "Add evaluation model",
+        "reconfigure": "Reconfigure evaluation model"
+      },
+      "step": {
+        "init": {
+          "title": "Radiance Decision / Evaluation",
+          "data": {
+            "name": "Name",
+            "model": "Decision model"
+          }
+        }
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
+        "cannot_connect": "Unable to fetch models from Radiance.",
+        "reconfigure_successful": "Evaluation model updated."
+      }
+    },
+    "tts": {
+      "entry_type": "Text-to-Speech",
+      "initiate_flow": {
+        "user": "Add TTS engine",
+        "reconfigure": "Reconfigure TTS engine"
+      },
+      "step": {
+        "init": {
+          "title": "Radiance Text-to-Speech",
+          "data": {
+            "name": "Name",
+            "model": "Speech model",
+            "voice": "Default voice (optional)",
+            "instructions": "Voice instructions (optional)",
+            "streaming": "Enable low-latency WebSocket streaming",
+            "split_granularity": "Streaming split granularity",
+            "speed": "Speech speed (1.0 = default)",
+            "language": "Language (batch mode, optional)"
+          }
+        }
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
+        "cannot_connect": "Unable to fetch models from Radiance.",
+        "reconfigure_successful": "TTS engine updated."
+      }
+    },
+    "stt": {
+      "entry_type": "Speech-to-Text",
+      "initiate_flow": {
+        "user": "Add STT engine",
+        "reconfigure": "Reconfigure STT engine"
+      },
+      "step": {
+        "init": {
+          "title": "Radiance Speech-to-Text",
+          "data": {
+            "name": "Name",
+            "model": "ASR model",
+            "streaming": "Enable low-latency realtime WebSocket streaming",
+            "language": "Forced language code (leave blank for auto/HA language)",
+            "prompt": "Recognition context prompt (optional)",
+            "keywords": "Comma-separated keywords (optional)",
+            "delay": "Streaming settle delay"
+          }
+        }
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
+        "cannot_connect": "Unable to fetch models from Radiance.",
+        "reconfigure_successful": "STT engine updated."
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "server_health": {
+        "name": "Server health"
+      }
+    },
+    "sensor": {
+      "loaded_models": {
+        "name": "Loaded models"
+      },
+      "requests_in_flight": {
+        "name": "Requests in flight"
+      },
+      "uptime": {
+        "name": "Uptime"
+      },
+      "gpu_vram_used": {
+        "name": "VRAM used"
+      },
+      "gpu_busy": {
+        "name": "GPU utilization"
+      },
+      "gpu_temperature": {
+        "name": "Temperature"
+      },
+      "gpu_power": {
+        "name": "Power"
+      }
+    }
+  },
+  "services": {
+    "warm_cache": {
+      "name": "Warm prefix cache",
+      "description": "Pre-warm Radiance's KV prefix cache for one or more Radiance conversation entities."
+    }
+  }
+}
