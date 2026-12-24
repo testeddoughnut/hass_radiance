@@ -236,7 +236,7 @@ class RadianceBaseLLMEntity(Entity):
     """Base entity for Radiance LLM-backed platforms."""
 
     _attr_has_entity_name = True
-    _attr_name = None
+    _attr_name: str | None = None
 
     def __init__(
         self,

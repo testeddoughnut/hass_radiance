@@ -49,6 +49,8 @@ PLATFORMS: tuple[Platform, ...] = (
     Platform.BINARY_SENSOR,
     Platform.CONVERSATION,
     Platform.SENSOR,
+    Platform.STT,
+    Platform.TTS,
 )
 
 WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(

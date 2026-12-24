@@ -1,0 +1,116 @@
+"""Tests for Radiance TTS platform (WS streaming and HTTP batch)."""
+
+from __future__ import annotations
+
+import struct
+from typing import TYPE_CHECKING
+
+from homeassistant.components.tts import (
+    DOMAIN as TTS_DOMAIN,
+    TextToSpeechCommonOption,
+    TTSAudioRequest,
+)
+from homeassistant.config_entries import ConfigSubentryData
+
+from custom_components.radiance.const import (
+    CONF_INSTRUCTIONS,
+    CONF_LANGUAGE,
+    CONF_MODEL,
+    CONF_SPLIT_GRANULARITY,
+    CONF_STREAMING,
+    CONF_VOICE,
+    SPLIT_GRANULARITY_CLAUSE,
+    SUBENTRY_TTS,
+)
+
+from .conftest import setup_radiance_entry
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from homeassistant.core import HomeAssistant
+
+    from .mock_radiance import MockRadianceServer
+
+
+async def test_tts_streaming_and_voice_discovery(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Ming Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "narrator",
+                CONF_INSTRUCTIONS: "Speak warmly.",
+                CONF_STREAMING: True,
+                CONF_SPLIT_GRANULARITY: SPLIT_GRANULARITY_CLAUSE,
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = hass.data[TTS_DOMAIN].get_entity("tts.ming_voice")
+    assert entity is not None
+    assert entity.async_supports_streaming_input() is True
+
+    voices = entity.async_get_supported_voices("en-US")
+    assert voices is not None
+    assert [v.voice_id for v in voices] == ["narrator", "US_Emma"]
+
+    async def llm_tokens() -> AsyncGenerator[str]:
+        yield "Lights are on. "
+        yield "Anything else?"
+
+    response = await entity.internal_async_stream_tts_audio(
+        TTSAudioRequest(
+            language="en-US",
+            options={TextToSpeechCommonOption.VOICE: "narrator"},
+            message_gen=llm_tokens(),
+        )
+    )
+    assert response.extension == "wav"
+    chunks = [chunk async for chunk in response.data_gen]
+    # Single 44-byte streaming WAV header + 4 raw PCM chunks (2 sentences * 2 chunks)
+    assert len(chunks) == 5
+    assert chunks[0][:4] == b"RIFF"
+    (sr,) = struct.unpack("<I", chunks[0][24:28])
+    assert sr == 24000
+    assert all(not c.startswith(b"RIFF") for c in chunks[1:])
+    assert mock_radiance.speech_ws_configs[0]["voice"] == "narrator"
+    assert mock_radiance.speech_ws_configs[0]["instructions"] == "Speak warmly."
+    assert mock_radiance.speech_ws_configs[0]["split_granularity"] == "clause"
+
+
+async def test_tts_batch_mode(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Batch Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "US_Emma",
+                CONF_STREAMING: False,
+                CONF_LANGUAGE: "en",
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = hass.data[TTS_DOMAIN].get_entity("tts.batch_voice")
+    assert entity is not None
+    assert entity.async_supports_streaming_input() is False
+
+    ext, audio = await entity.async_internal_get_tts_audio(
+        "Hello batch world", "en-US", {}
+    )
+    assert ext == "wav"
+    assert audio is not None
+    assert audio[:4] == b"RIFF"
+    assert mock_radiance.speech_requests[0]["voice"] == "US_Emma"
+    assert mock_radiance.speech_requests[0]["language"] == "en"

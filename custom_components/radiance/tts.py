@@ -1,0 +1,242 @@
+"""Text-to-Speech platform for Radiance (WS streaming and HTTP batch)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, override
+
+from homeassistant.components.tts import (
+    TextToSpeechCommonOption,
+    TextToSpeechEntity,
+    TTSAudioRequest,
+    TTSAudioResponse,
+    TtsAudioType,
+    Voice,
+)
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+
+from .client import RadianceError
+from .const import (
+    CONF_INSTRUCTIONS,
+    CONF_LANGUAGE,
+    CONF_MODEL,
+    CONF_SPLIT_GRANULARITY,
+    CONF_STREAMING,
+    CONF_TTS_SPEED,
+    CONF_VOICE,
+    DEFAULT_SPLIT_GRANULARITY,
+    DEFAULT_TTS_SPEED,
+    DEFAULT_TTS_STREAMING,
+    SUBENTRY_TTS,
+)
+from .entity import RadianceBaseLLMEntity
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Mapping
+
+    from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+    from . import RadianceConfigEntry
+
+PARALLEL_UPDATES = 0
+
+SUPPORTED_LANGUAGES: list[str] = [
+    "ar-SA",
+    "cs-CZ",
+    "da-DK",
+    "de-DE",
+    "el-GR",
+    "en-US",
+    "es-ES",
+    "fi-FI",
+    "fr-FR",
+    "he-IL",
+    "hi-IN",
+    "hu-HU",
+    "id-ID",
+    "it-IT",
+    "ja-JP",
+    "ko-KR",
+    "nl-NL",
+    "no-NO",
+    "pl-PL",
+    "pt-PT",
+    "ro-RO",
+    "ru-RU",
+    "sv-SE",
+    "th-TH",
+    "tr-TR",
+    "uk-UA",
+    "vi-VN",
+    "zh-CN",
+]
+
+
+SUPPORTED_OPTIONS: list[str] = [
+    TextToSpeechCommonOption.VOICE,
+    TextToSpeechCommonOption.PREFERRED_FORMAT,
+]
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: RadianceConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up Radiance TTS entities."""
+    for subentry in config_entry.subentries.values():
+        if subentry.subentry_type != SUBENTRY_TTS:
+            continue
+        async_add_entities(
+            [RadianceTTSEntity(config_entry, subentry)],
+            config_subentry_id=subentry.subentry_id,
+        )
+
+
+class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
+    """Radiance Text-to-Speech entity with low-latency WebSocket streaming."""
+
+    _attr_has_entity_name = False
+    _attr_default_language = "en-US"
+    _attr_supported_languages = SUPPORTED_LANGUAGES
+    _attr_supported_options = SUPPORTED_OPTIONS
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+    ) -> None:
+        """Initialize the TTS entity."""
+        super().__init__(entry, subentry, model_key=CONF_MODEL)
+        self._attr_name = subentry.title
+        self._voices: list[Voice] = []
+        card = entry.runtime_data.coordinator.get_model_card(self.model_id)
+        if card is not None and card.capabilities.audio_voices:
+            self._voices = [Voice(v, v) for v in card.capabilities.audio_voices]
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Populate available voices from /v1/audio/voices when added."""
+        await super().async_added_to_hass()
+        voices = await self.entry.runtime_data.coordinator.async_get_voices(
+            self.model_id
+        )
+        if voices.all_voices:
+            self._voices = [Voice(v, v) for v in voices.all_voices]
+
+    @property
+    def _streaming_enabled(self) -> bool:
+        return bool(self.subentry.data.get(CONF_STREAMING, DEFAULT_TTS_STREAMING))
+
+    @override
+    def async_supports_streaming_input(self) -> bool:
+        """Return whether streaming text input over WS is enabled."""
+        return self._streaming_enabled
+
+    @callback
+    @override
+    def async_get_supported_voices(self, language: str) -> list[Voice] | None:
+        """Return discovered voice library and built-in voices."""
+        return self._voices or None
+
+    @property
+    @override
+    def default_options(self) -> Mapping[str, Any]:
+        """Return default TTS options."""
+        opts: dict[str, Any] = {
+            TextToSpeechCommonOption.PREFERRED_FORMAT: "wav",
+        }
+        configured_voice = self.subentry.data.get(CONF_VOICE)
+        if isinstance(configured_voice, str) and configured_voice.strip():
+            opts[TextToSpeechCommonOption.VOICE] = configured_voice.strip()
+        elif self._voices:
+            opts[TextToSpeechCommonOption.VOICE] = self._voices[0].voice_id
+        return opts
+
+    def _resolve_voice(self, options: Mapping[str, Any]) -> str | None:
+        voice = options.get(TextToSpeechCommonOption.VOICE) or self.subentry.data.get(
+            CONF_VOICE
+        )
+        if isinstance(voice, str) and voice.strip():
+            return voice.strip()
+        return None
+
+    def _resolve_instructions(self) -> str | None:
+        instr = self.subentry.data.get(CONF_INSTRUCTIONS)
+        if isinstance(instr, str) and instr.strip():
+            return instr.strip()
+        return None
+
+    def _resolve_speed(self) -> float | None:
+        raw = self.subentry.data.get(CONF_TTS_SPEED, DEFAULT_TTS_SPEED)
+        speed = float(raw) if raw is not None else DEFAULT_TTS_SPEED
+        return None if speed == 1.0 else speed
+
+    def _resolve_split_granularity(self) -> str:
+        return str(
+            self.subentry.data.get(CONF_SPLIT_GRANULARITY, DEFAULT_SPLIT_GRANULARITY)
+        )
+
+    @override
+    async def async_stream_tts_audio(
+        self, request: TTSAudioRequest
+    ) -> TTSAudioResponse:
+        """Stream LLM text deltas over WS /v1/audio/speech/stream into WAV audio."""
+        if not self._streaming_enabled:
+            return await super().async_stream_tts_audio(request)
+
+        client = self.entry.runtime_data.client
+        model = self.model_id
+        voice = self._resolve_voice(request.options)
+        instructions = self._resolve_instructions()
+        split_granularity = self._resolve_split_granularity()
+        speed = self._resolve_speed()
+
+        async def _data_gen() -> AsyncGenerator[bytes]:
+            try:
+                async for chunk in client.stream_speech(
+                    model,
+                    request.message_gen,
+                    voice=voice,
+                    instructions=instructions,
+                    split_granularity=split_granularity,
+                    speed=speed,
+                    wrap_wav=True,
+                ):
+                    yield chunk
+            except RadianceError as err:
+                raise HomeAssistantError(
+                    f"Radiance streaming TTS failed: {err.message}"
+                ) from err
+
+        return TTSAudioResponse("wav", _data_gen())
+
+    @override
+    async def async_get_tts_audio(
+        self, message: str, language: str, options: dict[str, Any]
+    ) -> TtsAudioType:
+        """Synthesize complete WAV audio via POST /v1/audio/speech."""
+        client = self.entry.runtime_data.client
+        configured_lang = self.subentry.data.get(CONF_LANGUAGE)
+        lang_param = (
+            configured_lang.strip()
+            if isinstance(configured_lang, str) and configured_lang.strip()
+            else None
+        )
+        try:
+            audio_bytes = await client.synthesize_speech(
+                self.model_id,
+                message,
+                voice=self._resolve_voice(options),
+                instructions=self._resolve_instructions(),
+                language=lang_param,
+                speed=self._resolve_speed(),
+                split_granularity=self._resolve_split_granularity(),
+                response_format="wav",
+            )
+        except RadianceError as err:
+            raise HomeAssistantError(f"Radiance TTS failed: {err.message}") from err
+
+        return "wav", audio_bytes
