@@ -16,12 +16,21 @@ from homeassistant.config_entries import (
     ConfigSubentryFlow,
     SubentryFlowResult,
 )
-from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
+from homeassistant.const import (
+    CONF_EXCLUDE,
+    CONF_LLM_HASS_API,
+    CONF_NAME,
+    CONF_PROMPT,
+    TargetKey,
+)
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import SectionConfig, section
 from homeassistant.helpers import (
     area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
     floor_registry as fr,
+    label_registry as lr,
     llm,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -37,6 +46,7 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TargetSelector,
     TemplateSelector,
     TextSelector,
     TextSelectorConfig,
@@ -82,6 +92,7 @@ from .const import (
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
     CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -190,12 +201,25 @@ _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
     SECTION_RECOGNITION_CONTEXT: (
         CONF_STT_PROMPT,
         CONF_STT_KEYWORDS,
-        CONF_STT_PRESEED_PERSONS,
-        CONF_STT_PRESEED_FLOORS,
-        CONF_STT_PRESEED_AREAS,
-        CONF_STT_PRESEED_EXPOSED_ENTITIES,
+        CONF_STT_PRESEED_TARGETS,
     ),
 }
+
+_TARGET_KEYS: tuple[str, ...] = (
+    TargetKey.FLOOR_ID,
+    TargetKey.AREA_ID,
+    TargetKey.DEVICE_ID,
+    TargetKey.ENTITY_ID,
+    TargetKey.LABEL_ID,
+)
+
+_LEGACY_PRESEED_KEYS: tuple[str, ...] = (
+    CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PRESEED_FLOORS,
+    CONF_STT_PRESEED_AREAS,
+    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_AREAS_FLOORS,
+)
 
 STEP_USER_DATA_SCHEMA = probatio.Schema(
     {
@@ -368,68 +392,128 @@ def _stt_language_selector(
     return LanguageSelector()
 
 
-def _disambiguated_entity_options(
-    items: list[tuple[str, str]],
-) -> list[SelectOptionDict]:
-    """Build SelectOptionDicts sorted by label, appending ID when names collide."""
-    counts: dict[str, int] = {}
-    for _, name in items:
-        key = name.casefold()
-        counts[key] = counts.get(key, 0) + 1
-    return [
-        SelectOptionDict(
-            value=item_id,
-            label=f"{name} ({item_id})" if counts[name.casefold()] > 1 else name,
+def _clean_target_dict(
+    raw: Any,
+    valid_ids: Mapping[str, set[str]] | None = None,
+    *,
+    allow_exclude: bool = True,
+) -> dict[str, Any]:
+    """Normalize a TargetSelector dict, stripping empty keys and optional stale IDs."""
+    if not isinstance(raw, Mapping):
+        return {}
+
+    cleaned: dict[str, Any] = {}
+    for key in _TARGET_KEYS:
+        val = raw.get(key)
+        raw_items: list[str]
+        if isinstance(val, str):
+            raw_items = [val]
+        elif isinstance(val, list):
+            raw_items = [item for item in val if isinstance(item, str)]
+        else:
+            raw_items = []
+
+        seen: set[str] = set()
+        items: list[str] = []
+        allowed = valid_ids.get(key) if valid_ids is not None else None
+        for item in raw_items:
+            stripped = item.strip()
+            if not stripped or stripped in seen:
+                continue
+            if allowed is not None and stripped not in allowed:
+                continue
+            seen.add(stripped)
+            items.append(stripped)
+        if items:
+            cleaned[key] = items
+
+    if allow_exclude and isinstance(raw.get(CONF_EXCLUDE), Mapping):
+        cleaned_exclude = _clean_target_dict(
+            raw[CONF_EXCLUDE], valid_ids, allow_exclude=False
         )
-        for item_id, name in sorted(items, key=lambda p: (p[1].casefold(), p[0]))
-    ]
+        if cleaned_exclude:
+            cleaned[CONF_EXCLUDE] = cleaned_exclude
+
+    return cleaned
 
 
-def _person_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
-    """Return selectable options for Home Assistant person entities."""
-    items = [
-        (state.entity_id, " ".join(state.name.split()) or state.entity_id)
-        for state in hass.states.async_all("person")
-    ]
-    return _disambiguated_entity_options(items)
+def _valid_target_id_sets(hass: HomeAssistant) -> dict[str, set[str]]:
+    """Return currently valid IDs per TargetKey for pruning stale target selections."""
+    return {
+        TargetKey.FLOOR_ID: {
+            f.floor_id for f in fr.async_get(hass).async_list_floors()
+        },
+        TargetKey.AREA_ID: {a.id for a in ar.async_get(hass).async_list_areas()},
+        TargetKey.DEVICE_ID: {d.id for d in dr.async_get(hass).devices},
+        TargetKey.ENTITY_ID: (
+            {s.entity_id for s in hass.states.async_all()}
+            | set(er.async_get(hass).entities.keys())
+        ),
+        TargetKey.LABEL_ID: {
+            lbl.label_id for lbl in lr.async_get(hass).async_list_labels()
+        },
+    }
 
 
-def _floor_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
-    """Return selectable options for Home Assistant floors."""
-    items = [
-        (floor.floor_id, " ".join(floor.name.split()) or floor.floor_id)
-        for floor in fr.async_get(hass).async_list_floors()
-    ]
-    return _disambiguated_entity_options(items)
+def _default_person_entity_ids(hass: HomeAssistant) -> list[str]:
+    """Return sorted person entity IDs for default STT keyword preseeding."""
+    return sorted(state.entity_id for state in hass.states.async_all("person"))
 
 
-def _area_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
-    """Return selectable options for Home Assistant areas."""
-    items = [
-        (area.id, " ".join(area.name.split()) or area.id)
-        for area in ar.async_get(hass).async_list_areas()
-    ]
-    return _disambiguated_entity_options(items)
+def _migrate_legacy_preseeds(
+    hass: HomeAssistant,
+    current: dict[str, Any],
+    valid_ids: Mapping[str, set[str]],
+) -> dict[str, Any]:
+    """Convert legacy per-category STT preseed keys into a TargetSelector dict."""
+    legacy_af = current.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
+    raw_persons = current.pop(CONF_STT_PRESEED_PERSONS, None)
+    raw_floors = current.pop(CONF_STT_PRESEED_FLOORS, None)
+    raw_areas = current.pop(CONF_STT_PRESEED_AREAS, None)
+    raw_entities = current.pop(CONF_STT_PRESEED_EXPOSED_ENTITIES, None)
 
+    if legacy_af is True:
+        if raw_floors is None:
+            raw_floors = True
+        if raw_areas is None:
+            raw_areas = True
 
-def _exposed_entity_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
-    """Return selectable options for entities exposed to Assist."""
-    items = [
-        (state.entity_id, " ".join(state.name.split()) or state.entity_id)
-        for state in hass.states.async_all()
-        if async_should_expose(hass, conversation.DOMAIN, state.entity_id)
-    ]
-    return _disambiguated_entity_options(items)
+    entity_ids: list[str] = []
+    if raw_persons is True:
+        entity_ids.extend(_default_person_entity_ids(hass))
+    elif isinstance(raw_persons, list):
+        entity_ids.extend(p for p in raw_persons if isinstance(p, str))
 
-
-def _preseed_select_selector(options: list[SelectOptionDict]) -> SelectSelector:
-    """Return a multi-select dropdown for STT recognition keyword preseeding."""
-    return SelectSelector(
-        SelectSelectorConfig(
-            options=options,
-            multiple=True,
-            mode=SelectSelectorMode.DROPDOWN,
+    if raw_entities is True:
+        entity_ids.extend(
+            sorted(
+                state.entity_id
+                for state in hass.states.async_all()
+                if async_should_expose(hass, conversation.DOMAIN, state.entity_id)
+            )
         )
+    elif isinstance(raw_entities, list):
+        entity_ids.extend(e for e in raw_entities if isinstance(e, str))
+
+    floor_ids: list[str] = []
+    if raw_floors is True:
+        floor_ids.extend(sorted(valid_ids[TargetKey.FLOOR_ID]))
+    elif isinstance(raw_floors, list):
+        floor_ids.extend(f for f in raw_floors if isinstance(f, str))
+
+    area_ids: list[str] = []
+    if raw_areas is True:
+        area_ids.extend(sorted(valid_ids[TargetKey.AREA_ID]))
+    elif isinstance(raw_areas, list):
+        area_ids.extend(a for a in raw_areas if isinstance(a, str))
+
+    return _clean_target_dict(
+        {
+            TargetKey.FLOOR_ID: floor_ids,
+            TargetKey.AREA_ID: area_ids,
+            TargetKey.ENTITY_ID: entity_ids,
+        },
+        valid_ids,
     )
 
 
@@ -1384,33 +1468,6 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
     ) -> SubentryFlowResult:
         return await self.async_step_init(user_input)
 
-    @staticmethod
-    def _normalize_preseed_current(
-        current: dict[str, Any],
-        key: str,
-        valid_ids: list[str],
-    ) -> None:
-        """Migrate legacy booleans and prune stale IDs on reconfigure."""
-        raw = current.get(key)
-        if raw is True:
-            if valid_ids:
-                current[key] = list(valid_ids)
-            else:
-                current.pop(key, None)
-        elif raw is False or raw is None:
-            current.pop(key, None)
-        elif isinstance(raw, list):
-            valid_set = set(valid_ids)
-            filtered = [
-                item for item in raw if isinstance(item, str) and item in valid_set
-            ]
-            if filtered:
-                current[key] = filtered
-            else:
-                current.pop(key, None)
-        else:
-            current.pop(key, None)
-
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
@@ -1423,16 +1480,12 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
         except RadianceError:
             return self.async_abort(reason="cannot_connect")
 
-        person_opts = _person_select_options(self.hass)
-        floor_opts = _floor_select_options(self.hass)
-        area_opts = _area_select_options(self.hass)
-        exposed_opts = _exposed_entity_select_options(self.hass)
-
         errors: dict[str, str] = {}
         if user_input is not None:
             data = _flatten_section_data(user_input, _STT_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
-            data.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
+            for legacy_key in _LEGACY_PRESEED_KEYS:
+                data.pop(legacy_key, None)
 
             lang_mode = data.get(CONF_STT_LANGUAGE_MODE, DEFAULT_STT_LANGUAGE_MODE)
             raw_lang = data.get(CONF_LANGUAGE)
@@ -1455,26 +1508,25 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
             ):
                 data.pop(CONF_STT_PROMPT, None)
 
-            for list_key in (
-                CONF_STT_KEYWORDS,
-                CONF_STT_PRESEED_PERSONS,
-                CONF_STT_PRESEED_FLOORS,
-                CONF_STT_PRESEED_AREAS,
-                CONF_STT_PRESEED_EXPOSED_ENTITIES,
-            ):
-                raw_list = data.get(list_key)
-                if isinstance(raw_list, list):
-                    cleaned_list = [
-                        cleaned
-                        for item in raw_list
-                        if isinstance(item, str) and (cleaned := item.strip())
-                    ]
-                    if cleaned_list:
-                        data[list_key] = cleaned_list
-                    else:
-                        data.pop(list_key, None)
-                elif raw_list is not None:
-                    data.pop(list_key, None)
+            raw_keywords = data.get(CONF_STT_KEYWORDS)
+            if isinstance(raw_keywords, list):
+                cleaned_keywords = [
+                    cleaned
+                    for item in raw_keywords
+                    if isinstance(item, str) and (cleaned := item.strip())
+                ]
+                if cleaned_keywords:
+                    data[CONF_STT_KEYWORDS] = cleaned_keywords
+                else:
+                    data.pop(CONF_STT_KEYWORDS, None)
+            elif raw_keywords is not None:
+                data.pop(CONF_STT_KEYWORDS, None)
+
+            cleaned_targets = _clean_target_dict(data.get(CONF_STT_PRESEED_TARGETS))
+            if cleaned_targets:
+                data[CONF_STT_PRESEED_TARGETS] = cleaned_targets
+            else:
+                data.pop(CONF_STT_PRESEED_TARGETS, None)
 
             if not errors:
                 return self._finish_subentry(title, data)
@@ -1496,26 +1548,24 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
         elif current.get(CONF_STT_LANGUAGE_MODE) != STT_LANGUAGE_MODE_CUSTOM:
             current.pop(CONF_LANGUAGE, None)
 
-        # Migrate legacy combined areas/floors boolean into split ID lists
-        legacy_af = current.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
-        if legacy_af is True:
-            current.setdefault(CONF_STT_PRESEED_FLOORS, True)
-            current.setdefault(CONF_STT_PRESEED_AREAS, True)
-
-        self._normalize_preseed_current(
-            current, CONF_STT_PRESEED_PERSONS, [o["value"] for o in person_opts]
-        )
-        self._normalize_preseed_current(
-            current, CONF_STT_PRESEED_FLOORS, [o["value"] for o in floor_opts]
-        )
-        self._normalize_preseed_current(
-            current, CONF_STT_PRESEED_AREAS, [o["value"] for o in area_opts]
-        )
-        self._normalize_preseed_current(
-            current,
-            CONF_STT_PRESEED_EXPOSED_ENTITIES,
-            [o["value"] for o in exposed_opts],
-        )
+        valid_ids = _valid_target_id_sets(self.hass)
+        if self._is_new:
+            if person_ids := _default_person_entity_ids(self.hass):
+                current[CONF_STT_PRESEED_TARGETS] = {TargetKey.ENTITY_ID: person_ids}
+        elif CONF_STT_PRESEED_TARGETS in current:
+            for legacy_key in _LEGACY_PRESEED_KEYS:
+                current.pop(legacy_key, None)
+            cleaned_targets = _clean_target_dict(
+                current[CONF_STT_PRESEED_TARGETS], valid_ids
+            )
+            if cleaned_targets:
+                current[CONF_STT_PRESEED_TARGETS] = cleaned_targets
+            else:
+                current.pop(CONF_STT_PRESEED_TARGETS, None)
+        else:
+            migrated = _migrate_legacy_preseeds(self.hass, current, valid_ids)
+            if migrated:
+                current[CONF_STT_PRESEED_TARGETS] = migrated
 
         stt_opts = _model_select_options(models, "stt")
         selected_model = (
@@ -1587,17 +1637,8 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                                 )
                             ),
                             probatio.Optional(
-                                CONF_STT_PRESEED_PERSONS
-                            ): _preseed_select_selector(person_opts),
-                            probatio.Optional(
-                                CONF_STT_PRESEED_FLOORS
-                            ): _preseed_select_selector(floor_opts),
-                            probatio.Optional(
-                                CONF_STT_PRESEED_AREAS
-                            ): _preseed_select_selector(area_opts),
-                            probatio.Optional(
-                                CONF_STT_PRESEED_EXPOSED_ENTITIES
-                            ): _preseed_select_selector(exposed_opts),
+                                CONF_STT_PRESEED_TARGETS
+                            ): TargetSelector(),
                         }
                     ),
                     options=SectionConfig(collapsed=True),

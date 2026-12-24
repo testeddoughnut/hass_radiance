@@ -379,18 +379,12 @@
               "data": {
                 "prompt": "Context prompt",
                 "keywords": "Custom keywords",
-                "preseed_persons": "Persons",
-                "preseed_floors": "Floors",
-                "preseed_areas": "Areas",
-                "preseed_exposed_entities": "Exposed entities"
+                "preseed_targets": "Preseed vocabulary from Home Assistant"
               },
               "data_description": {
                 "prompt": "Optional context or spelling hints sent to the speech model. Supports Home Assistant Jinja templates; avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
                 "keywords": "Specific names, places, or terms to bias transcription toward.",
-                "preseed_persons": "Select Home Assistant persons whose names and aliases are included as recognition keywords.",
-                "preseed_floors": "Select Home Assistant floors whose names and aliases are included as recognition keywords.",
-                "preseed_areas": "Select Home Assistant areas whose names and aliases are included as recognition keywords.",
-                "preseed_exposed_entities": "Select Assist-exposed entities whose names and aliases are included as recognition keywords. Keeping this list focused reduces silence hallucinations."
+                "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. New setups include persons by default; keeping this list focused reduces silence hallucinations."
               }
             }
           }

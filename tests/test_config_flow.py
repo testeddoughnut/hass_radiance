@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant import config_entries
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
-from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
+from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT, TargetKey
 from homeassistant.data_entry_flow import FlowResultType, section
 from homeassistant.helpers import (
     area_registry as ar,
@@ -21,6 +21,7 @@ from homeassistant.helpers.selector import (
     LanguageSelector,
     SelectSelector,
     SelectSelectorMode,
+    TargetSelector,
     TemplateSelector,
     TextSelector,
 )
@@ -50,11 +51,9 @@ from custom_components.radiance.const import (
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
-    CONF_STT_PRESEED_AREAS,
     CONF_STT_PRESEED_AREAS_FLOORS,
-    CONF_STT_PRESEED_EXPOSED_ENTITIES,
-    CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_THINKING_MODE,
     CONF_URL,
@@ -379,7 +378,7 @@ async def test_subentry_flows_all_five_types(
     assert tts_res["data"][CONF_STREAMING] is True
     await hass.async_block_till_done()
 
-    # STT subentry (LanguageSelector, TemplateSelector, multi-select preseed pickers)
+    # STT subentry (LanguageSelector, TemplateSelector, TargetSelector preseed)
     floor_up = fr.async_get(hass).async_create("Upstairs")
     area_kitchen = ar.async_get(hass).async_create("Kitchen")
     ent_reg = er.async_get(hass)
@@ -398,19 +397,21 @@ async def test_subentry_flows_all_five_types(
     stt_fields = _schema_fields(stt_flow["data_schema"])
     assert isinstance(stt_fields[CONF_STT_LANGUAGE_MODE], SelectSelector)
     assert isinstance(stt_fields[CONF_LANGUAGE], LanguageSelector)
-    ctx_fields = _schema_fields(stt_fields[SECTION_RECOGNITION_CONTEXT].schema)
+    ctx_sec = stt_fields[SECTION_RECOGNITION_CONTEXT]
+    ctx_fields = _schema_fields(ctx_sec.schema)
     assert isinstance(ctx_fields[CONF_STT_PROMPT], TemplateSelector)
     assert isinstance(ctx_fields[CONF_STT_KEYWORDS], TextSelector)
     assert ctx_fields[CONF_STT_KEYWORDS].config["multiple"] is True
-    for preseed_key in (
-        CONF_STT_PRESEED_PERSONS,
-        CONF_STT_PRESEED_FLOORS,
-        CONF_STT_PRESEED_AREAS,
-        CONF_STT_PRESEED_EXPOSED_ENTITIES,
-    ):
-        assert isinstance(ctx_fields[preseed_key], SelectSelector)
-        assert ctx_fields[preseed_key].config["multiple"] is True
-        assert ctx_fields[preseed_key].config["mode"] == SelectSelectorMode.DROPDOWN
+    assert isinstance(ctx_fields[CONF_STT_PRESEED_TARGETS], TargetSelector)
+
+    # New STT subentry defaults preseed_targets to person entities only
+    ctx_suggested = {
+        getattr(k, "schema", k): getattr(k, "description", None)
+        for k in ctx_sec.schema.schema
+    }
+    assert ctx_suggested[CONF_STT_PRESEED_TARGETS] == {
+        "suggested_value": {TargetKey.ENTITY_ID: ["person.kathryn"]}
+    }
 
     # Selecting custom language mode without a language shows validation error
     stt_err = await hass.config_entries.subentries.async_configure(
@@ -444,10 +445,11 @@ async def test_subentry_flows_all_five_types(
             SECTION_RECOGNITION_CONTEXT: {
                 CONF_STT_PROMPT: "Smart home",
                 CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
-                CONF_STT_PRESEED_PERSONS: ["person.kathryn"],
-                CONF_STT_PRESEED_FLOORS: [floor_up.floor_id],
-                CONF_STT_PRESEED_AREAS: [area_kitchen.id],
-                CONF_STT_PRESEED_EXPOSED_ENTITIES: [lamp.entity_id],
+                CONF_STT_PRESEED_TARGETS: {
+                    TargetKey.FLOOR_ID: [floor_up.floor_id],
+                    TargetKey.AREA_ID: [area_kitchen.id],
+                    TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
+                },
             },
         },
     )
@@ -455,10 +457,11 @@ async def test_subentry_flows_all_five_types(
     assert stt_res["data"][CONF_STT_LANGUAGE_MODE] == STT_LANGUAGE_MODE_AUTO
     assert CONF_LANGUAGE not in stt_res["data"]
     assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom"]
-    assert stt_res["data"][CONF_STT_PRESEED_PERSONS] == ["person.kathryn"]
-    assert stt_res["data"][CONF_STT_PRESEED_FLOORS] == [floor_up.floor_id]
-    assert stt_res["data"][CONF_STT_PRESEED_AREAS] == [area_kitchen.id]
-    assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] == [lamp.entity_id]
+    assert stt_res["data"][CONF_STT_PRESEED_TARGETS] == {
+        TargetKey.FLOOR_ID: [floor_up.floor_id],
+        TargetKey.AREA_ID: [area_kitchen.id],
+        TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
+    }
     assert stt_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
 
@@ -720,18 +723,58 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
     assert lang_mode_key.description == {"suggested_value": STT_LANGUAGE_MODE_CUSTOM}
     assert lang_key.description == {"suggested_value": "en"}
 
-    # Legacy preseed_areas_floors=True expanded into floors + areas; stale person pruned
+    # Legacy preseed_areas_floors=True and preseed_persons migrated into TargetSelector
+    # dict with stale person pruned.
     ctx_sec = _schema_fields(reconf["data_schema"])[SECTION_RECOGNITION_CONTEXT]
     ctx_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
         for k in ctx_sec.schema.schema
     }
-    assert ctx_suggested[CONF_STT_PRESEED_FLOORS] == {
-        "suggested_value": [floor_main.floor_id]
+    assert ctx_suggested[CONF_STT_PRESEED_TARGETS] == {
+        "suggested_value": {
+            TargetKey.FLOOR_ID: [floor_main.floor_id],
+            TargetKey.AREA_ID: [area_office.id],
+            TargetKey.ENTITY_ID: ["person.david"],
+        }
     }
-    assert ctx_suggested[CONF_STT_PRESEED_AREAS] == {
-        "suggested_value": [area_office.id]
+
+    # Submitting with empty targets clears preseed_targets and removes legacy keys
+    cleared = await hass.config_entries.subentries.async_configure(
+        reconf["flow_id"],
+        {
+            CONF_MODEL: "qwen3-asr",
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
+            CONF_LANGUAGE: "en",
+            SECTION_STREAMING_SETTINGS: {
+                CONF_STREAMING: True,
+                CONF_STT_DELAY: "low",
+                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
+            },
+            SECTION_RECOGNITION_CONTEXT: {
+                CONF_STT_PRESEED_TARGETS: {},
+            },
+        },
+    )
+    assert cleared["type"] is FlowResultType.ABORT
+    assert cleared["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    updated_data = entry.subentries[subentry_id].data
+    assert CONF_STT_PRESEED_TARGETS not in updated_data
+    assert CONF_STT_PRESEED_AREAS_FLOORS not in updated_data
+    assert CONF_STT_PRESEED_PERSONS not in updated_data
+
+    # Reopening reconfigure after clearing stays empty (does not re-add persons)
+    reconf_empty = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": subentry_id,
+        },
+    )
+    assert reconf_empty["type"] is FlowResultType.FORM
+    ctx_sec_2 = _schema_fields(reconf_empty["data_schema"])[SECTION_RECOGNITION_CONTEXT]
+    ctx_suggested_2 = {
+        getattr(k, "schema", k): getattr(k, "description", None)
+        for k in ctx_sec_2.schema.schema
     }
-    assert ctx_suggested[CONF_STT_PRESEED_PERSONS] == {
-        "suggested_value": ["person.david"]
-    }
+    assert ctx_suggested_2[CONF_STT_PRESEED_TARGETS] is None

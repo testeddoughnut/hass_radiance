@@ -123,11 +123,12 @@ DEFAULT_STT_LANGUAGE_MODE: Final = STT_LANGUAGE_MODE_AUTO
 CONF_STT_PROMPT: Final = "prompt"
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
+CONF_STT_PRESEED_TARGETS: Final = "preseed_targets"
+# Legacy preseed keys retained for backwards-compatible reading & migration
 CONF_STT_PRESEED_EXPOSED_ENTITIES: Final = "preseed_exposed_entities"
 CONF_STT_PRESEED_FLOORS: Final = "preseed_floors"
 CONF_STT_PRESEED_AREAS: Final = "preseed_areas"
 CONF_STT_PRESEED_PERSONS: Final = "preseed_persons"
-# Legacy boolean key retained for backwards-compatible migration
 CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
 DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "low"

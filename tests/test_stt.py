@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 from homeassistant.components import conversation, stt
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.const import ATTR_ENTITY_ID, CONF_EXCLUDE, TargetKey
 from homeassistant.helpers import (
     area_registry as ar,
+    device_registry as dr,
     entity_registry as er,
     floor_registry as fr,
+    label_registry as lr,
 )
 
 from custom_components.radiance.const import (
@@ -27,6 +29,7 @@ from custom_components.radiance.const import (
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
     CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     DOMAIN,
     PREWARM_MODE_WHEN_LOADED,
@@ -203,6 +206,126 @@ async def test_stt_batch_fallback(
     # "auto" omits forced language field
     assert "language" not in mock_radiance.transcription_requests[0]
     assert mock_radiance.transcription_requests[0]["file"][1][:4] == b"RIFF"
+
+
+async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclude(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """TargetSelector preseed resolves floors, areas, devices, entities, labels, and excludes."""
+    floor_reg = fr.async_get(hass)
+    upstairs = floor_reg.async_create("Upstairs", aliases={"Second Floor"})
+    floor_reg.async_create("Basement")
+
+    area_reg = ar.async_get(hass)
+    living = area_reg.async_create("Living Room", aliases={"Front Room"})
+    patio = area_reg.async_create("Patio")
+    area_reg.async_create("Garage")
+
+    label_reg = lr.async_get(hass)
+    voice_label = label_reg.async_create("Voice Vocabulary")
+    area_reg.async_update(patio.id, labels={voice_label.label_id})
+
+    ent_reg = er.async_get(hass)
+    lamp_entry = ent_reg.async_get_or_create(
+        "light",
+        "test",
+        "target_lamp",
+        suggested_object_id="target_lamp",
+        original_name="Dining Sconce",
+    )
+    ent_reg.async_update_entity(
+        lamp_entry.entity_id,
+        aliases=[er.COMPUTED_NAME, "Table Lamp"],
+        labels={voice_label.label_id},
+    )
+    hass.states.async_set(
+        lamp_entry.entity_id, "off", {"friendly_name": "Dining Sconce"}
+    )
+
+    excluded_entry = ent_reg.async_get_or_create(
+        "switch",
+        "test",
+        "target_excluded",
+        suggested_object_id="target_excluded",
+        original_name="Hidden Pump",
+    )
+    ent_reg.async_update_entity(excluded_entry.entity_id, labels={voice_label.label_id})
+    hass.states.async_set(
+        excluded_entry.entity_id, "off", {"friendly_name": "Hidden Pump"}
+    )
+
+    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+    hass.states.async_set("person.unselected", "home", {"friendly_name": "Unselected"})
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Target Seeded ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: "Household prompt.",
+                CONF_STT_KEYWORDS: ["living room", "Radiance"],
+                CONF_STT_PRESEED_TARGETS: {
+                    TargetKey.FLOOR_ID: [upstairs.floor_id],
+                    TargetKey.AREA_ID: [living.id],
+                    TargetKey.ENTITY_ID: ["person.kathryn"],
+                    TargetKey.LABEL_ID: [voice_label.label_id],
+                    CONF_EXCLUDE: {
+                        TargetKey.ENTITY_ID: [excluded_entry.entity_id],
+                    },
+                },
+                CONF_STT_DELAY: "low",
+            },
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    # Also test device name resolution via a registered device
+    dev_reg = dr.async_get(hass)
+    sonos_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={("test", "sonos_arc")},
+        name="Sonos Arc",
+    )
+    dev_reg.async_update_device(
+        sonos_dev.id, name_by_user="Living Room Soundbar", labels={voice_label.label_id}
+    )
+
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.target_seeded_asr")
+    assert entity is not None
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    _ = [
+        item
+        async for item in entity.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+
+    tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert tr_cfg["prompt"] == "Household prompt."
+    kws = tr_cfg["keywords"]
+    assert kws[:2] == ["living room", "Radiance"]
+    assert "Living Room" not in kws  # case-insensitive dedup with manual keyword
+    assert "Upstairs" in kws
+    assert "Second Floor" in kws
+    assert "Basement" not in kws
+    assert "Front Room" in kws
+    assert "Patio" in kws  # resolved via label
+    assert "Garage" not in kws
+    assert "Living Room Soundbar" in kws  # resolved via labeled device
+    assert "Kathryn" in kws
+    assert "Unselected" not in kws
+    assert "Dining Sconce" in kws  # resolved via labeled entity
+    assert "Table Lamp" in kws
+    assert "Hidden Pump" not in kws  # removed via exclude
 
 
 async def test_stt_selective_id_preseed_and_dedup(

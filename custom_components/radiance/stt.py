@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from difflib import SequenceMatcher
 import re
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import conversation, stt
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.const import CONF_EXCLUDE, TargetKey
 from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import (
     area_registry as ar,
+    device_registry as dr,
     entity_registry as er,
     floor_registry as fr,
     intent,
@@ -30,6 +33,7 @@ from .const import (
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
     CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     DEFAULT_STT_DELAY,
     DEFAULT_STT_LANGUAGE_MODE,
@@ -43,7 +47,7 @@ from .const import (
 from .entity import PrewarmPayload, RadiancePrewarmEntity
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterable
+    from collections.abc import AsyncGenerator, AsyncIterable, Callable
 
     from homeassistant.config_entries import ConfigSubentry
     from homeassistant.core import HomeAssistant, State
@@ -206,6 +210,21 @@ def _entity_names(
     return names
 
 
+def _extract_target_ids(mapping: Mapping[str, Any], key: str) -> set[str]:
+    """Extract a set of non-empty string IDs from a target selection key."""
+    val = mapping.get(key)
+    if isinstance(val, str):
+        stripped = val.strip()
+        return {stripped} if stripped else set()
+    if isinstance(val, list):
+        return {
+            stripped
+            for item in val
+            if isinstance(item, str) and (stripped := item.strip())
+        }
+    return set()
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: RadianceConfigEntry,
@@ -351,6 +370,11 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 if isinstance(part, str):
                     _add(part)
 
+        raw_targets = self.subentry.data.get(CONF_STT_PRESEED_TARGETS)
+        if isinstance(raw_targets, Mapping):
+            self._add_target_keywords(raw_targets, _add)
+            return keywords or None
+
         raw_persons = self.subentry.data.get(CONF_STT_PRESEED_PERSONS)
         raw_floors = self.subentry.data.get(CONF_STT_PRESEED_FLOORS)
         raw_areas = self.subentry.data.get(CONF_STT_PRESEED_AREAS)
@@ -452,6 +476,95 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                     _add(name)
 
         return keywords or None
+
+    def _add_target_keywords(
+        self,
+        raw_targets: Mapping[str, Any],
+        add_keyword: Callable[[str], None],
+    ) -> None:
+        """Resolve names and aliases from a TargetSelector selection."""
+        floor_ids = _extract_target_ids(raw_targets, TargetKey.FLOOR_ID)
+        area_ids = _extract_target_ids(raw_targets, TargetKey.AREA_ID)
+        device_ids = _extract_target_ids(raw_targets, TargetKey.DEVICE_ID)
+        entity_ids = _extract_target_ids(raw_targets, TargetKey.ENTITY_ID)
+        label_ids = _extract_target_ids(raw_targets, TargetKey.LABEL_ID)
+
+        raw_exclude = raw_targets.get(CONF_EXCLUDE)
+        ex_floors: set[str] = set()
+        ex_areas: set[str] = set()
+        ex_devices: set[str] = set()
+        ex_entities: set[str] = set()
+        ex_labels: set[str] = set()
+        if isinstance(raw_exclude, Mapping):
+            ex_floors = _extract_target_ids(raw_exclude, TargetKey.FLOOR_ID)
+            ex_areas = _extract_target_ids(raw_exclude, TargetKey.AREA_ID)
+            ex_devices = _extract_target_ids(raw_exclude, TargetKey.DEVICE_ID)
+            ex_entities = _extract_target_ids(raw_exclude, TargetKey.ENTITY_ID)
+            ex_labels = _extract_target_ids(raw_exclude, TargetKey.LABEL_ID)
+
+        if label_ids or ex_labels:
+            ent_reg = er.async_get(self.hass)
+            dev_reg = dr.async_get(self.hass)
+            area_reg = ar.async_get(self.hass)
+            for label_id in label_ids - ex_labels:
+                for ent_entry in ent_reg.entities.get_entries_for_label(label_id):
+                    if ent_entry.hidden_by is None:
+                        entity_ids.add(ent_entry.entity_id)
+                for dev_entry in dr.async_entries_for_label(dev_reg, label_id):
+                    device_ids.add(dev_entry.id)
+                for area_entry in area_reg.areas.get_areas_for_label(label_id):
+                    area_ids.add(area_entry.id)
+            for label_id in ex_labels:
+                for ent_entry in ent_reg.entities.get_entries_for_label(label_id):
+                    ex_entities.add(ent_entry.entity_id)
+                for dev_entry in dr.async_entries_for_label(dev_reg, label_id):
+                    ex_devices.add(dev_entry.id)
+                for area_entry in area_reg.areas.get_areas_for_label(label_id):
+                    ex_areas.add(area_entry.id)
+
+        floor_ids -= ex_floors
+        area_ids -= ex_areas
+        device_ids -= ex_devices
+        entity_ids -= ex_entities
+
+        if floor_ids:
+            floor_reg = fr.async_get(self.hass)
+            for floor_id in sorted(floor_ids):
+                if (floor := floor_reg.async_get_floor(floor_id)) is None:
+                    continue
+                add_keyword(floor.name)
+                for alias in sorted(floor.aliases):
+                    add_keyword(alias)
+
+        if area_ids:
+            area_reg = ar.async_get(self.hass)
+            for area_id in sorted(area_ids):
+                if (area := area_reg.async_get_area(area_id)) is None:
+                    continue
+                add_keyword(area.name)
+                for alias in sorted(area.aliases):
+                    add_keyword(alias)
+
+        if device_ids:
+            dev_reg = dr.async_get(self.hass)
+            for device_id in sorted(device_ids):
+                if (device := dev_reg.async_get(device_id)) is None:
+                    continue
+                if dev_name := (device.name_by_user or device.name):
+                    add_keyword(dev_name)
+
+        if entity_ids:
+            ent_reg = er.async_get(self.hass)
+            for entity_id in sorted(entity_ids):
+                entry = ent_reg.async_get(entity_id)
+                if (state := self.hass.states.get(entity_id)) is not None:
+                    for name in _entity_names(self.hass, state, entry):
+                        add_keyword(name)
+                elif entry is not None:
+                    if fallback_name := (entry.name or entry.original_name):
+                        add_keyword(fallback_name)
+                    for alias in sorted(a for a in entry.aliases if isinstance(a, str)):
+                        add_keyword(alias)
 
     @staticmethod
     def _combine_batch_prompt(
