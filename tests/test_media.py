@@ -56,10 +56,12 @@ def test_streaming_wav_header_and_pcm_to_wav() -> None:
     assert len(header) == 44
     assert header[:4] == b"RIFF"
     assert header[8:12] == b"WAVE"
+    (riff_size,) = struct.unpack("<I", header[4:8])
     (sr,) = struct.unpack("<I", header[24:28])
     (data_size,) = struct.unpack("<I", header[40:44])
+    assert riff_size == 0xFFFFFFFF
     assert sr == 24000
-    assert data_size == 0
+    assert data_size == 0xFFFFFFFF
 
     pcm = b"\x01\x00\x02\x00" * 10
     wav_bytes = pcm_to_wav(pcm, sample_rate=16000, channels=1, sample_width=2)

@@ -80,10 +80,11 @@ def make_streaming_wav_header(
     channels: int = 1,
     sample_width: int = 2,
 ) -> bytes:
-    """Create a 44-byte RIFF/WAVE header with unknown/streaming length (0).
+    """Create a 44-byte RIFF/WAVE header with unknown/streaming length (0xFFFFFFFF).
 
-    Home Assistant's TTS pipeline streams continuous WAV responses using a
-    0-length header followed by raw 16-bit little-endian PCM chunks.
+    Browsers and WAV readers treat a data size of 0 literally (failing playback),
+    so unknown-length streaming WAV headers mark both RIFF and data chunk sizes
+    as 0xFFFFFFFF (matching Radiance's wav_header(-1) and HA's google_cloud TTS).
     """
     byte_rate = sample_rate * channels * sample_width
     block_align = channels * sample_width
@@ -91,7 +92,7 @@ def make_streaming_wav_header(
     return struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
-        36,
+        0xFFFFFFFF,
         b"WAVE",
         b"fmt ",
         16,
@@ -102,7 +103,7 @@ def make_streaming_wav_header(
         block_align,
         bits_per_sample,
         b"data",
-        0,
+        0xFFFFFFFF,
     )
 
 
