@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_ENTITY_ID, Platform
+from homeassistant.const import ATTR_DEVICE_ID, ATTR_ENTITY_ID, Platform
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
@@ -56,6 +56,7 @@ PLATFORMS: tuple[Platform, ...] = (
 WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(
     {
         probatio.Optional(ATTR_ENTITY_ID): cv.entity_ids,
+        probatio.Optional(ATTR_DEVICE_ID): str,
     }
 )
 
@@ -101,8 +102,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     f"No loaded Radiance conversation entities matched {sorted(target_ids)}"
                 )
 
+            device_id: str | None = call.data.get(ATTR_DEVICE_ID)
             for entity in matched:
-                await entity.async_warm_cache(force=True)
+                await entity.async_warm_cache(force=True, device_id=device_id)
 
         hass.services.async_register(
             DOMAIN,

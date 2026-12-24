@@ -261,3 +261,19 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     )
     assert len(mock_radiance.chat_requests) == before + 1
     assert mock_radiance.chat_requests[-1][0]["model"] == "cold-chat-model"
+
+    # Real turn with extra_system_prompt is remembered and reused on subsequent restart warm
+    await conversation.async_converse(
+        hass,
+        text="Hello",
+        conversation_id="conv-sat",
+        context=Context(),
+        device_id="sat-device-1",
+        agent_id="conversation.primary_voice",
+        extra_system_prompt="You are in the Kitchen.",
+    )
+    mock_radiance.fleet["uptime_s"] = 1.0
+    await entry.runtime_data.coordinator.async_refresh()
+    assert await primary.async_warm_cache(force=False) is True
+    warm_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+    assert "You are in the Kitchen." in warm_sys

@@ -7,3 +7,13 @@ warm_cache:
     entity:
       integration: radiance
       domain: conversation
+  fields:
+    device_id:
+      name: Assist satellite device ID
+      description: >-
+        Optional device ID of an Assist satellite to render timer tools and area
+        context for during cache warming. Defaults to the last real conversation
+        turn's context.
+      required: false
+      selector:
+        device: {}

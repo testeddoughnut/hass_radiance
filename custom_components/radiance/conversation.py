@@ -7,11 +7,15 @@ import contextlib
 import hashlib
 from typing import TYPE_CHECKING, Any, Literal, override
 
-from homeassistant.components import conversation
+from homeassistant.components import conversation, intent as intent_comp
 from homeassistant.const import CONF_LLM_HASS_API, CONF_PROMPT, MATCH_ALL
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import chat_session, llm
+from homeassistant.helpers import (
+    chat_session,
+    entity_registry as er,
+    llm,
+)
 from homeassistant.helpers.json import json_dumps
 
 from .client import RadianceError
@@ -71,6 +75,8 @@ class RadianceConversationEntity(
                 conversation.ConversationEntityFeature.CONTROL
             )
         self._last_warm_key: str | None = None
+        self._last_llm_context: llm.LLMContext | None = None
+        self._last_extra_system_prompt: str | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
         self._unsub_coordinator: Any = None
 
@@ -143,7 +149,30 @@ class RadianceConversationEntity(
             f"{DOMAIN}_prewarm_{self.subentry.subentry_id}",
         )
 
-    async def async_warm_cache(self, *, force: bool = False) -> bool:
+    def _find_default_satellite_device_id(self) -> str | None:
+        """Return a timer-capable Assist satellite device_id if one exists.
+
+        Voice satellites with timers cause HA's AssistAPI to inject timer tool
+        schemas at the start of the prompt (~1,000 tokens). Using a real
+        satellite device_id ensures the pre-warmed prefix matches voice turns.
+        """
+        ent_reg = er.async_get(self.hass)
+        for ent in ent_reg.entities.values():
+            if (
+                ent.domain == "assist_satellite"
+                and ent.disabled_by is None
+                and ent.device_id is not None
+                and intent_comp.async_device_supports_timers(self.hass, ent.device_id)
+            ):
+                return ent.device_id
+        return None
+
+    async def async_warm_cache(
+        self,
+        *,
+        force: bool = False,
+        device_id: str | None = None,
+    ) -> bool:
         """Pre-warm Radiance's KV prefix cache for this conversation entity.
 
         Returns True if a warm request was sent, False if skipped (e.g. cold
@@ -161,6 +190,37 @@ class RadianceConversationEntity(
         ):
             return False
 
+        # Reuse the last real turn's LLMContext (preserving satellite device_id,
+        # timer tools, user permissions, language, and extra_system_prompt) so
+        # the pre-warmed prefix matches real Assist requests token-for-token.
+        if device_id is not None:
+            warm_context = llm.LLMContext(
+                platform=DOMAIN,
+                context=self._last_llm_context.context
+                if self._last_llm_context
+                else None,
+                language=self._last_llm_context.language
+                if self._last_llm_context
+                else self.hass.config.language,
+                assistant=conversation.DOMAIN,
+                device_id=device_id,
+                agent_id=self.entity_id,
+            )
+            extra_prompt = self._last_extra_system_prompt
+        elif self._last_llm_context is not None:
+            warm_context = self._last_llm_context
+            extra_prompt = self._last_extra_system_prompt
+        else:
+            warm_context = llm.LLMContext(
+                platform=DOMAIN,
+                context=None,
+                language=self.hass.config.language,
+                assistant=conversation.DOMAIN,
+                device_id=self._find_default_satellite_device_id(),
+                agent_id=self.entity_id,
+            )
+            extra_prompt = None
+
         # Render the exact system prompt & tools that a real conversation turn uses
         options = self.subentry.data
         with (
@@ -169,17 +229,10 @@ class RadianceConversationEntity(
         ):
             try:
                 await chat_log.async_provide_llm_data(
-                    llm.LLMContext(
-                        platform=DOMAIN,
-                        context=None,
-                        language=self.hass.config.language,
-                        assistant=conversation.DOMAIN,
-                        device_id=None,
-                        agent_id=self.entity_id,
-                    ),
+                    warm_context,
                     options.get(CONF_LLM_HASS_API),
                     options.get(CONF_PROMPT),
-                    None,
+                    extra_prompt,
                 )
             except conversation.ConverseError as err:
                 raise HomeAssistantError(
@@ -251,9 +304,12 @@ class RadianceConversationEntity(
     ) -> conversation.ConversationResult:
         """Process a user conversation turn with streaming."""
         options = self.subentry.data
+        llm_context = user_input.as_llm_context(DOMAIN)
+        self._last_llm_context = llm_context
+        self._last_extra_system_prompt = user_input.extra_system_prompt
         try:
             await chat_log.async_provide_llm_data(
-                user_input.as_llm_context(DOMAIN),
+                llm_context,
                 options.get(CONF_LLM_HASS_API),
                 options.get(CONF_PROMPT),
                 user_input.extra_system_prompt,
