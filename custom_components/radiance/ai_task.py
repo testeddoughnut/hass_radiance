@@ -166,12 +166,17 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
     ) -> None:
         """Initialize the AI Task entity."""
         super().__init__(entry, subentry, model_key=CONF_CHAT_MODEL)
+
+    @property
+    @override
+    def supported_features(self) -> ai_task.AITaskEntityFeature:
+        """Return dynamically resolved AI Task features."""
         features = ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
         if self._chat_model_id:
             features |= ai_task.AITaskEntityFeature.GENERATE_DATA
         if self._image_model_id:
             features |= ai_task.AITaskEntityFeature.GENERATE_IMAGE
-        self._attr_supported_features = features
+        return features
 
     @property
     def _chat_model_id(self) -> str | None:

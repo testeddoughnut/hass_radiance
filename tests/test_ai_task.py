@@ -312,5 +312,52 @@ async def test_ai_task_prefix_cache_prewarm_and_service(
         rewarmed_bs = hass.states.get("binary_sensor.home_ai_task_prefix_cache_warmed")
         assert rewarmed_bs is not None
         assert rewarmed_bs.state == "on"
+
+        # Calling async_generate_data without caller tools injects subentry CONF_LLM_HASS_API
+        gen_res = await ai_task.async_generate_data(
+            hass,
+            task_name="summarize_home",
+            entity_id="ai_task.home_ai_task",
+            instructions="Summarize home status",
+        )
+        assert gen_res.data == "Hello world!"
+        gen_body = mock_radiance.chat_requests[-1][0]
+        assert "Available home sensors summary." in gen_body["messages"][0]["content"]
     finally:
         unreg()
+
+
+async def test_ai_task_cold_omni_model_updates_supported_features_when_loaded(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Cold chat model that later reports image_generation gains GENERATE_IMAGE dynamically."""
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_AI_TASK_DATA,
+            title="Omni Task",
+            unique_id=None,
+            data={CONF_CHAT_MODEL: "cold-chat-model"},
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    initial_state = hass.states.get("ai_task.omni_task")
+    assert initial_state is not None
+    assert not (
+        initial_state.attributes["supported_features"]
+        & ai_task.AITaskEntityFeature.GENERATE_IMAGE
+    )
+
+    for model in mock_radiance.models:
+        if model["id"] == "cold-chat-model":
+            model["state"] = "resident"
+            model["capabilities"] = {"chat": True, "image_generation": True}
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    loaded_state = hass.states.get("ai_task.omni_task")
+    assert loaded_state is not None
+    assert (
+        loaded_state.attributes["supported_features"]
+        & ai_task.AITaskEntityFeature.GENERATE_IMAGE
+    )

@@ -22,7 +22,12 @@ from homeassistant.util import dt as dt_util
 import probatio
 
 from . import WarmCacheStatus
-from .client import ChatStreamChunk, RadianceError, RadianceModelLoadError
+from .client import (
+    ChatStreamChunk,
+    ChatUsage,
+    RadianceError,
+    RadianceModelLoadError,
+)
 from .const import (
     CONF_CHAT_MODEL,
     CONF_IMAGE_MODEL,
@@ -291,26 +296,45 @@ def _trim_messages(
     messages: list[dict[str, Any]],
     max_history: int,
 ) -> list[dict[str, Any]]:
-    """Trim non-system messages to max_history without leaving orphaned turns."""
-    if max_history <= 0 or len(messages) <= max_history + 1:
+    """Trim non-system messages to max_history without cutting the active turn."""
+    if max_history <= 0:
         return messages
-    system_msgs = [m for m in messages[:1] if m.get("role") == "system"]
-    rest = messages[len(system_msgs) :]
-    trimmed = rest[-max_history:]
-    # Ensure trimmed history starts on a user turn (drops orphaned tool/assistant msgs)
-    while trimmed and trimmed[0].get("role") != "user":
-        trimmed.pop(0)
-    return system_msgs + trimmed
+    sys_end = 0
+    while sys_end < len(messages) and messages[sys_end].get("role") == "system":
+        sys_end += 1
+    system_msgs = messages[:sys_end]
+    rest = messages[sys_end:]
+    if len(rest) <= max_history:
+        return messages
+
+    # Never trim past the start of the active user turn so multi-step or
+    # parallel tool calls within the current turn are never orphaned or dropped.
+    last_user_idx = next(
+        (
+            idx
+            for idx in range(len(rest) - 1, -1, -1)
+            if rest[idx].get("role") == "user"
+        ),
+        0,
+    )
+    start_idx = min(len(rest) - max_history, last_user_idx)
+    while start_idx < last_user_idx and rest[start_idx].get("role") != "user":
+        start_idx += 1
+    return system_msgs + rest[start_idx:]
 
 
 async def _transform_stream(
     stream: AsyncIterable[ChatStreamChunk],
+    on_usage: Callable[[ChatUsage], None] | None = None,
 ) -> AsyncGenerator[conversation.AssistantContentDeltaDict]:
     """Transform Radiance SSE chunks into Home Assistant ChatLog delta dicts."""
     sent_role = False
     tool_buffers: dict[int, dict[str, str]] = {}
 
     async for chunk in stream:
+        if chunk.usage is not None and on_usage is not None:
+            on_usage(chunk.usage)
+
         delta: conversation.AssistantContentDeltaDict = {}
         if not sent_role:
             sent_role = True
@@ -437,6 +461,8 @@ class RadianceBaseLLMEntity(Entity):
                     msg["content"] = item.content
                 elif not item.tool_calls:
                     msg["content"] = ""
+                if item.thinking_content:
+                    msg["reasoning_content"] = item.thinking_content
                 if item.tool_calls:
                     msg["tool_calls"] = [
                         {
@@ -537,10 +563,16 @@ class RadianceBaseLLMEntity(Entity):
             if session_id:
                 payload["session_id"] = session_id
 
+            last_usage: ChatUsage | None = None
+
+            def _capture_usage(usage: ChatUsage) -> None:
+                nonlocal last_usage
+                last_usage = usage
+
             try:
                 stream = client.chat_completion_stream(payload, session_id=session_id)
                 async for _content in chat_log.async_add_delta_content_stream(
-                    self.entity_id, _transform_stream(stream)
+                    self.entity_id, _transform_stream(stream, _capture_usage)
                 ):
                     pass
             except RadianceModelLoadError as err:
@@ -553,6 +585,19 @@ class RadianceBaseLLMEntity(Entity):
                 raise HomeAssistantError(
                     f"Error talking to Radiance: {err.message}"
                 ) from err
+
+            if last_usage is not None:
+                chat_log.async_trace(
+                    {
+                        "stats": {
+                            "input_tokens": last_usage.prompt_tokens,
+                            "cached_tokens": last_usage.cached_tokens,
+                            "output_tokens": last_usage.completion_tokens,
+                            "reasoning_tokens": last_usage.reasoning_tokens,
+                            "total_tokens": last_usage.total_tokens,
+                        }
+                    }
+                )
 
             if not chat_log.unresponded_tool_results:
                 break

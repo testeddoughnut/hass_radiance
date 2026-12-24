@@ -134,6 +134,7 @@ async def test_conversation_streamed_tool_calling_loop(
                         "index": 0,
                         "delta": {
                             "role": "assistant",
+                            "reasoning_content": "User asked to toggle kitchen light.",
                             "tool_calls": [
                                 {
                                     "index": 0,
@@ -207,8 +208,14 @@ async def test_conversation_streamed_tool_calling_loop(
         assert result.response.speech["plain"]["speech"] == "Kitchen light is on."
         assert tool.calls == [{"room": "kitchen"}]
         assert len(mock_radiance.chat_requests) == 2
-        # Second request includes tool role message with structured result
+        # Second request preserves assistant reasoning_content and includes tool result
         second_msgs = mock_radiance.chat_requests[1][0]["messages"]
+        assistant_msgs = [m for m in second_msgs if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert (
+            assistant_msgs[0]["reasoning_content"]
+            == "User asked to toggle kitchen light."
+        )
         tool_msgs = [m for m in second_msgs if m["role"] == "tool"]
         assert len(tool_msgs) == 1
         assert tool_msgs[0]["tool_call_id"] == "call_1"
@@ -493,6 +500,28 @@ def test_trim_messages_and_encode_attachments(tmp_path: Path) -> None:
     trimmed = _trim_messages(msgs, max_history=4)
     assert [m["role"] for m in trimmed] == ["system", "user", "assistant", "user"]
     assert trimmed[1]["content"] == "u2"
+
+    # Active user turn with tool chain exceeding max_history must never be dropped
+    active_tool_turn = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old_u"},
+        {"role": "assistant", "content": "old_a"},
+        {"role": "user", "content": "turn off all lights"},
+        {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}, {"id": "c3"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+        {"role": "tool", "tool_call_id": "c3", "content": "{}"},
+    ]
+    trimmed_active = _trim_messages(active_tool_turn, max_history=2)
+    assert [m["role"] for m in trimmed_active] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+    ]
+    assert trimmed_active[1]["content"] == "turn off all lights"
 
     img_file = tmp_path / "photo.jpg"
     img_file.write_bytes(b"\xff\xd8\xff")
