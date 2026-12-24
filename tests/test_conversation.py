@@ -487,6 +487,54 @@ async def test_warm_cache_service_targets_device_and_area_with_satellite_id(
     assert len(mock_radiance.chat_requests) == 2
 
 
+async def test_lora_child_model_resolves_parent_open_state_and_generation(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """LoRA child cards (state=None, parent=<base>) inherit resident state and load gen."""
+    mock_radiance.models.append(
+        {
+            "id": "qwen4-35b:uncensored",
+            "object": "model",
+            "owned_by": "radiance",
+            "state": None,
+            "parent": "qwen4-35b",
+            "capabilities": {"chat": True, "tools": True, "reasoning": True},
+        }
+    )
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_CONVERSATION,
+            title="LoRA Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen4-35b:uncensored",
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+    coordinator = entry.runtime_data.coordinator
+    assert coordinator.is_model_open("qwen4-35b:uncensored") is True
+    assert len(mock_radiance.chat_requests) == 1
+    assert mock_radiance.chat_requests[0][0]["model"] == "qwen4-35b:uncensored"
+
+    state = hass.states.get("conversation.lora_voice")
+    assert state is not None
+    assert state.attributes["cache_warmed"] is True
+    bs = hass.states.get("binary_sensor.lora_voice_prefix_cache_warmed")
+    assert bs is not None
+    assert bs.state == "on"
+
+    # Reloading the parent model invalidates the LoRA child's warm status
+    for fm in mock_radiance.fleet["models"]:
+        if fm["id"] == "qwen4-35b":
+            fm["loads"] = 2
+    await coordinator.async_refresh()
+    reloaded_bs = hass.states.get("binary_sensor.lora_voice_prefix_cache_warmed")
+    assert reloaded_bs is not None
+    assert reloaded_bs.state == "off"
+
+
 def test_trim_messages_and_encode_attachments(tmp_path: Path) -> None:
     """History trimming starts on a user turn, and attachment encoding honors allow_docs."""
     msgs = [

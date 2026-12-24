@@ -91,7 +91,7 @@ def is_warm_status_current(
     coord_data = coordinator.data
     current_gen = (
         coord_data.boot_generation,
-        coord_data.model_generations.get(model_id, (0, 0)),
+        coordinator.get_model_generation(model_id),
     )
     return status.warm_gen == current_gen
 
@@ -775,7 +775,7 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
 
             coord_data = coordinator.data
             boot_gen = coord_data.boot_generation
-            model_gen = coord_data.model_generations.get(model, (0, 0))
+            model_gen = coordinator.get_model_generation(model)
             digest = self._warm_digest(boot_gen, model_gen, model, payload)
 
             if not force and digest == self._last_warm_key:
@@ -790,6 +790,14 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
                     extra_params=payload.extra_params,
                 )
             except RadianceError as err:
+                if not was_open and err.status in (400, 404, 501):
+                    with contextlib.suppress(Exception):
+                        await coordinator.async_refresh()
+                    if (
+                        await self._async_build_prewarm_payload(device_id=device_id)
+                        is None
+                    ):
+                        return False
                 raise HomeAssistantError(
                     f"Failed to pre-warm Radiance prefix cache for '{model}': {err.message}"
                 ) from err
@@ -801,7 +809,7 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
                     await coordinator.async_refresh()
                 coord_data = coordinator.data
                 boot_gen = coord_data.boot_generation
-                model_gen = coord_data.model_generations.get(model, (0, 0))
+                model_gen = coordinator.get_model_generation(model)
                 digest = self._warm_digest(boot_gen, model_gen, model, payload)
 
             self._last_warm_key = digest

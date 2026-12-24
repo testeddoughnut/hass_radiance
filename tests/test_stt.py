@@ -738,3 +738,87 @@ async def test_stt_invalid_jinja_prompt_returns_error_state(
         _pcm_metadata(), mic_stream()
     )
     assert batch_res.result is stt.SpeechResultState.ERROR
+
+
+async def test_stt_supported_languages_and_cold_non_chat_prewarm(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """STT supported languages match Radiance ASR and cold non-chat ASR skips prewarm."""
+    mock_radiance.models.append(
+        {
+            "id": "cold-cohere-asr",
+            "object": "model",
+            "owned_by": "radiance",
+            "state": "cold",
+        }
+    )
+
+    def _wake_non_chat_on_error() -> None:
+        for m in mock_radiance.models:
+            if m["id"] == "cold-cohere-asr":
+                m["state"] = "resident"
+                m["capabilities"] = {"chat": False, "audio_transcription": True}
+
+    mock_radiance.chat_error = (
+        501,
+        {"error": {"message": "model has no chat template", "type": "not_implemented"}},
+        {},
+    )
+    _wake_non_chat_on_error()
+    # Revert to cold until first chat attempt; auto_load_on_request will mark resident
+    mock_radiance.models[-1]["state"] = "cold"
+    mock_radiance.models[-1].pop("capabilities", None)
+    mock_radiance.auto_load_on_request = True
+
+    orig_maybe_mark = mock_radiance._maybe_mark_loaded
+
+    def _mark_with_caps(model_id: str) -> None:
+        orig_maybe_mark(model_id)
+        if model_id == "cold-cohere-asr":
+            for m in mock_radiance.models:
+                if m["id"] == "cold-cohere-asr":
+                    m["capabilities"] = {"chat": False, "audio_transcription": True}
+
+    mock_radiance._maybe_mark_loaded = _mark_with_caps  # type: ignore[method-assign]
+    mock_radiance.chat_error = None
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Cold Cohere",
+            unique_id=None,
+            data={CONF_MODEL: "cold-cohere-asr"},
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.cold_cohere")
+    assert entity is not None
+    for supported_tag in ("fil-PH", "fa-IR", "mk-MK", "yue-HK"):
+        assert supported_tag in entity.supported_languages
+    for unsupported_tag in ("he-IL", "no-NO", "uk-UA"):
+        assert unsupported_tag not in entity.supported_languages
+
+    # Simulate 501 when waking cold non-chat ASR via warm_cache
+    def _reject_non_chat_after_wake(model_id: str) -> None:
+        _mark_with_caps(model_id)
+        mock_radiance.chat_error = (
+            501,
+            {"error": {"message": "no chat template"}},
+            {},
+        )
+
+    mock_radiance._maybe_mark_loaded = _reject_non_chat_after_wake  # type: ignore[method-assign]
+    # Move _maybe_mark_loaded before chat_error by invoking warm_cache when chat_error triggers after wake
+    mock_radiance.models[-1]["state"] = "resident"
+    mock_radiance.models[-1]["capabilities"] = {
+        "chat": False,
+        "audio_transcription": True,
+    }
+    mock_radiance.chat_error = (
+        501,
+        {"error": {"message": "no chat template"}},
+        {},
+    )
+    warmable = entry.runtime_data.warmable_entities["stt.cold_cohere"]
+    # Before coordinator refresh, coordinator still thinks cold-cohere-asr is cold
+    assert await warmable.async_warm_cache(force=True) is False

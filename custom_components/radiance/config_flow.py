@@ -313,6 +313,28 @@ def _reasoning_effort_selector(efforts: list[str] | None = None) -> SelectSelect
     )
 
 
+def _discover_reasoning_efforts(
+    models: list[ModelCard],
+    selected_model: str | None,
+) -> list[str] | None:
+    """Return model-reported reasoning_efforts for selected_model or known chat models."""
+    if isinstance(selected_model, str) and selected_model:
+        card = next((c for c in models if c.id == selected_model), None)
+        if card is not None and card.capabilities.reasoning_efforts:
+            return card.capabilities.reasoning_efforts
+
+    combined: list[str] = []
+    seen: set[str] = set()
+    for card in models:
+        if not card.capabilities.chat or not card.capabilities.reasoning_efforts:
+            continue
+        for effort in card.capabilities.reasoning_efforts:
+            if effort not in seen:
+                seen.add(effort)
+                combined.append(effort)
+    return combined or None
+
+
 def _split_granularity_selector() -> SelectSelector:
     """Return the TTS text split granularity selector."""
     return SelectSelector(
@@ -934,15 +956,9 @@ class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
 
         model_opts = _model_select_options(models, "chat")
         current_model_id = current.get(CONF_MODEL)
-        current_card = (
-            next((c for c in models if c.id == current_model_id), None)
-            if isinstance(current_model_id, str)
-            else None
-        )
-        reasoning_efforts = (
-            current_card.capabilities.reasoning_efforts
-            if current_card is not None
-            else None
+        reasoning_efforts = _discover_reasoning_efforts(
+            models,
+            current_model_id if isinstance(current_model_id, str) else None,
         )
 
         schema: dict[Any, Any] = {}

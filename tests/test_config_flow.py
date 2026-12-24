@@ -128,6 +128,7 @@ def test_strings_and_translations_in_sync_and_valid() -> None:
     assert strings_text == en_text
 
     parsed = json.loads(strings_text)
+    assert parsed["selector"]["reasoning_effort"]["options"]["xhigh"] == "Very high"
 
     def _check_step_container(container: dict[str, Any]) -> None:
         for step in container.get("step", {}).values():
@@ -267,6 +268,15 @@ async def test_subentry_flows_all_five_types(
     entry = await setup_radiance_entry(hass, mock_radiance)
 
     # Conversation subentry (collapsed sections -> flat stored data)
+    for model in mock_radiance.models:
+        if model["id"] == "qwen4-35b":
+            model["capabilities"]["reasoning_efforts"] = [
+                "none",
+                "minimal",
+                "low",
+                "high",
+                "xhigh",
+            ]
     conv_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_CONVERSATION),
         context={"source": config_entries.SOURCE_USER},
@@ -276,6 +286,14 @@ async def test_subentry_flows_all_five_types(
     assert isinstance(conv_fields[CONF_PROMPT], TemplateSelector)
     assert isinstance(conv_fields[CONF_LLM_HASS_API], SelectSelector)
     assert conv_fields[CONF_LLM_HASS_API].config["mode"] == SelectSelectorMode.DROPDOWN
+    reason_fields = _schema_fields(conv_fields[SECTION_REASONING_SETTINGS].schema)
+    assert reason_fields[CONF_REASONING_EFFORT].config["options"] == [
+        "none",
+        "minimal",
+        "low",
+        "high",
+        "xhigh",
+    ]
 
     conv_res = await hass.config_entries.subentries.async_configure(
         conv_flow["flow_id"],

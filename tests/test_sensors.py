@@ -101,3 +101,36 @@ async def test_graceful_degradation_when_fleet_admin_denied(
     model_state = hass.states.get("sensor.radiance_test_model_qwen4_35b")
     assert model_state is not None
     assert model_state.state == "resident"
+
+
+async def test_single_model_404_fleet_and_outage_recovery(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Single-model servers (404 /admin/fleet) track outage recovery via boot_generation."""
+    mock_radiance.fleet_status_code = 404
+    mock_radiance.models = [
+        {
+            "id": "qwen4-35b",
+            "object": "model",
+            "owned_by": "radiance",
+            "capabilities": {"chat": True},
+        }
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance)
+    coordinator = entry.runtime_data.coordinator
+    assert coordinator.data.fleet is None
+    assert coordinator.data.fleet_access_denied is True
+    assert coordinator.is_model_open("qwen4-35b") is True
+    assert coordinator.data.boot_generation == 0
+
+    # Simulate transient server outage followed by recovery
+    await mock_radiance.stop()
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+
+    # Restart mock server on the original port is not needed if we update client.base_url
+    await mock_radiance.start()
+    entry.runtime_data.client.base_url = mock_radiance.base_url
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is True
+    assert coordinator.data.boot_generation == 1

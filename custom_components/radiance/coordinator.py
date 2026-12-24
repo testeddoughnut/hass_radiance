@@ -142,6 +142,8 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
                     model_generations.setdefault(alias, fm.load_generation)
         else:
             for model_id, card in models.items():
+                if card.parent is not None:
+                    continue
                 prev_state = self._last_model_states.get(model_id)
                 if card.is_resident and prev_state not in RESIDENT_STATES:
                     self._model_state_generations[model_id] = (
@@ -152,6 +154,15 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
                     self._model_state_generations.get(model_id, 0),
                     0,
                 )
+
+        # Propagate load generations to LoRA children and routed virtual pools
+        for model_id, card in models.items():
+            if model_id in model_generations:
+                continue
+            for target_id in (card.parent, card.routes_to):
+                if target_id and target_id in model_generations:
+                    model_generations[model_id] = model_generations[target_id]
+                    break
 
         return RadianceCoordinatorData(
             version=self.server_version,
@@ -167,21 +178,49 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         """Return the latest ModelCard for model_id if known."""
         return self.data.models.get(model_id)
 
+    def get_model_generation(self, model_id: str) -> tuple[int, int]:
+        """Return the current (loads, restores) generation for a model, alias, or LoRA."""
+        gens = self.data.model_generations
+        if model_id in gens:
+            return gens[model_id]
+        card = self.data.models.get(model_id)
+        if card is not None:
+            for target_id in (card.parent, card.routes_to):
+                if target_id and target_id in gens:
+                    return gens[target_id]
+        if ":" in model_id:
+            base = model_id.partition(":")[0]
+            if base in gens:
+                return gens[base]
+        return (0, 0)
+
     def is_model_open(self, model_id: str) -> bool:
-        """Return True if the model (or its routed virtual pool target) is resident."""
+        """Return True if the model (or its LoRA parent / routed pool target) is resident."""
+        return self._is_model_open_seen(model_id, set())
+
+    def _is_model_open_seen(self, model_id: str, seen: set[str]) -> bool:
+        if model_id in seen:
+            return False
+        seen.add(model_id)
         card = self.data.models.get(model_id)
         if card is not None:
             if card.is_resident:
                 return True
-            if card.routes_to and (target := self.data.models.get(card.routes_to)):
-                return target.is_resident
+            if card.parent and self._is_model_open_seen(card.parent, seen):
+                return True
+            if card.routes_to and self._is_model_open_seen(card.routes_to, seen):
+                return True
             # Single-model servers omit `state` on /v1/models cards
-            if card.state is None and self.data.fleet is None:
+            if card.state is None and card.parent is None and self.data.fleet is None:
                 return True
         if self.data.fleet is not None:
             for fm in self.data.fleet.models:
                 if (fm.id == model_id or model_id in fm.aliases) and fm.is_resident:
                     return True
+        if ":" in model_id:
+            base = model_id.partition(":")[0]
+            if base and base != model_id:
+                return self._is_model_open_seen(base, seen)
         return False
 
     async def async_get_voices(

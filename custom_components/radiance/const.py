@@ -71,6 +71,7 @@ REASONING_EFFORT_OPTIONS: Final[tuple[str, ...]] = (
     "low",
     "medium",
     "high",
+    "xhigh",
 )
 
 # Prefix-cache prewarm modes
