@@ -53,18 +53,18 @@ Allows Home Assistant to surface accurate errors to users (e.g. "Model failed to
 
 ---
 
-## 4. Expose Audio Output Format Metadata in `Server::audio_caps()`
+## 4. Expose Audio Output Format & Language Capabilities in `Server::audio_caps()`
 
 **Where:** `core/server/audio_gen.cpp` (`Server::audio_caps()`, lines 526–543)
 
 **Current behavior:**
-`audio_caps()` exposes `audio_response_formats` (`["wav", "pcm"]`), voices, and max seconds, but does not expose `audio_sample_rate`, `audio_channels`, or whether `WS /v1/audio/speech/stream` / `stream_audio` is supported for that model.
+`audio_caps()` exposes `audio_response_formats` (`["wav", "pcm"]`), voices, and max seconds, but does not expose `audio_sample_rate`, `audio_channels`, whether the model's audio template accepts `{language}` (models like `Ming3-TTS` accept `language`, whereas `Breeze-TTS-2` rejects it with `"this model takes no language; it speaks the input's own"`), or whether `WS /v1/audio/speech/stream` / `stream_audio` is supported for that model.
 
 **Recommendation:**
-Add `audio_sample_rate`, `audio_channels`, and `audio_streaming` (or `audio_stream_audio`) to `audio_caps()`.
+Add `audio_sample_rate`, `audio_channels`, `audio_language` (bool or supported language list), and `audio_streaming` (or `audio_stream_audio`) to `audio_caps()`.
 
 **Impact on `hass_radiance`:**
-Lets clients inspect audio parameters ahead of time and accurately advertise streaming support on cold/cached model cards.
+Lets clients inspect audio parameters ahead of time, hide or narrow the TTS `language` selector for models that speak the input's language directly, and accurately advertise streaming support on cold/cached model cards.
 
 ---
 

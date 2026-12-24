@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*", "[0-9]*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   tox:
@@ -15,6 +17,25 @@ jobs:
           python-version: "3.14"
       - name: Run tox (lint, typecheck, tests)
         run: uvx --with tox-uv tox
+      - name: Verify release tag matches manifest and pyproject versions
+        if: github.ref_type == 'tag'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          expected = os.environ["TAG_NAME"].removeprefix("v")
+          manifest_ver = json.loads(
+              Path("custom_components/radiance/manifest.json").read_text()
+          )["version"]
+          pyproject_ver = tomllib.loads(
+              Path("pyproject.toml").read_text()
+          )["project"]["version"]
+          assert manifest_ver == expected, f"manifest.json {manifest_ver!r} != tag {expected!r}"
+          assert pyproject_ver == expected, f"pyproject.toml {pyproject_ver!r} != tag {expected!r}"
+          PY
 
   hassfest:
     runs-on: ubuntu-latest

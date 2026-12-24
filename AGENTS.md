@@ -29,6 +29,7 @@ custom_components/radiance/
 ├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT (Jinja prompt, TargetSelector preseed, echo guard, prewarm)
 ├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
 ├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
+├── icons.json           # MDI icons for entities, warm_cache service, and config flow sections
 ├── services.yaml        # radiance.warm_cache service schema
 ├── strings.json         # Source UI translations (must stay identical to translations/en.json)
 ├── translations/en.json # English UI translations (keep in sync with strings.json)
@@ -119,7 +120,7 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
 - **Platform concurrency**: Set `PARALLEL_UPDATES = 0` on entity platforms.
 - **Translations**: `custom_components/radiance/strings.json` and `custom_components/radiance/translations/en.json` MUST be kept identical whenever UI labels, config fields, errors, abort reasons, service fields, or entity translation keys change.
 - **Secrets**: Mark API key fields with `probatio.Secret(CONF_API_KEY)` in `config_flow.py`, never echo `CONF_API_KEY` back in `suggested_values` on `reconfigure` (preserve the stored key when left blank), and keep `CONF_API_KEY` in `TO_REDACT` in `diagnostics.py`.
-- **Entity naming**: Primary subentry entities (`conversation`, `ai_task`, `tts`, `stt`) use `_attr_has_entity_name = True` and `_attr_name = None` so they inherit the subentry device name cleanly.
+- **Entity naming**: Primary subentry entities (`conversation`, `ai_task`, `stt`) use `_attr_has_entity_name = True` and `_attr_name = None` so they inherit the subentry device name cleanly. `RadianceTTSEntity` MUST override `_attr_has_entity_name = False` and `self._attr_name = subentry.title` because HA Core's `SpeechManager._async_get_tts_audio` rejects any TTS entity whose `entity.name` is `None`.
 - **Targeted services**: Domain services with `target:` in `services.yaml` must build schemas with `cv.TARGET_SERVICE_FIELDS`, resolve targets via `service.async_extract_entity_ids`, and never name custom fields after standard target keys (`entity_id`, `device_id`, `area_id`, `floor_id`, `label_id`—e.g. `warm_cache` uses `satellite_device_id`).
 - **Chat sessions**: Always pass a `Context` to `chat_session.async_get_chat_session(hass, context=...)` (required for HA 2027.5+ compatibility).
 
@@ -147,15 +148,16 @@ These are verified behaviors of live Radiance servers (2.12–2.13+) that must n
 
 - **Never wake cold models during discovery/probing**: On multi-model fleets, bare `GET /version` returns HTTP `400` (`?model=` required), and passing a cold model to `/version` or `GET /v1/audio/voices?model=<id>` wakes it. `RadianceClient.probe_server()` checks `/health` and `/v1/models` first, then reads version from `/admin/fleet`, bare `/version`, or `/version?model=<already_resident>`. Both `tts.py` and `config_flow.py` MUST guard `/v1/audio/voices` calls with `coordinator.is_model_open(...)`.
 - **SSE & WebSocket stream resilience (`client/client.py`)**:
-  - Decode SSE chat streams with `codecs.getincrementaldecoder("utf-8")` so multi-byte UTF-8 sequences split across TCP chunks never corrupt.
+  - Decode SSE chat streams with `codecs.getincrementaldecoder("utf-8")` so multi-byte UTF-8 sequences split across TCP chunks never corrupt, and pass `stream_options: {"include_usage": True}` by default so Radiance emits final token and `cached_tokens` usage chunks.
+  - Read WebSocket frames via `await ws.receive()` (not `async for msg in ws`, whose `__anext__` swallows `CLOSE` frames) so `1008` close codes and `msg.extra` close reasons surface as `RadianceWebSocketError`.
   - In `stream_speech` and `stream_transcription`, close the WebSocket immediately when the upstream sender coroutine raises so the receiver loop aborts and propagates the exception instead of hanging until the 300 s receive timeout.
-- **Resident model states**: Radiance uses `"resident"` or `"open"` (`RESIDENT_STATES` in `client/models.py`), while single-model servers may omit `state` on `/v1/models`. Always check `card.is_resident` / `coordinator.is_model_open(model_id)` rather than comparing against a single literal string.
+- **Resident model states & LoRA children**: Radiance uses `"resident"` or `"open"` (`RESIDENT_STATES` in `client/models.py`), single-model servers may omit `state` on `/v1/models`, and LoRA child cards (`base:lora`) report `state=None` with `parent=<base>` (and are omitted from `/admin/fleet`). Always check `card.is_resident` / `coordinator.is_model_open(model_id)` and `coordinator.get_model_generation(model_id)` so LoRA children and routed virtual pools inherit residency and `(loads, restores)` generations from their base model.
 - **Graceful `/admin/fleet` degradation**: `/admin/fleet` may return `401`/`403` (non-admin or missing API key) or `404` (single-model server). `RadianceCoordinator` latches `_fleet_access_denied` and continues operating cleanly with `/health` + `/v1/models`.
 - **Cold models & custom IDs in selectors**: Unloaded models may have empty `capabilities`. Config flow model dropdowns must present matching capable models first, then cold/unknown models, with `custom_value=True` so virtual pool IDs, aliases, and `base:lora` names always work.
-- **Streaming TTS (`WS /v1/audio/speech/stream`)**:
+- **Streaming & batch TTS (`WS /v1/audio/speech/stream`, `POST /v1/audio/speech`)**:
   - Pass `?model=<id>` on the WebSocket URL and `Authorization: Bearer <key>` header when configured.
-  - Radiance's `session.config` allowlist rejects `"language"`; do NOT send `"language"` in `session.config` (only in batch `POST /v1/audio/speech`).
-  - `make_streaming_wav_header()` MUST write `0xFFFFFFFF` (unknown/streaming length) for both RIFF and `data` chunk sizes—never `0`, which breaks browser playback.
+  - Radiance's `session.config` allowlist rejects `"language"`; do NOT send `"language"` in `session.config` (only in batch `POST /v1/audio/speech`). Do NOT expose `speed` in the TTS UI (`audio_gen.cpp` rejects any `speed != 1.0` across all audio models).
+  - `make_streaming_wav_header()` MUST write `0xFFFFFFFF` (unknown/streaming length) for both RIFF and `data` chunk sizes—never `0`, which breaks browser playback—and `stream_speech(..., wrap_wav=True)` must yield a valid empty WAV header if an utterance produces zero spoken segments.
 - **Realtime STT (`WS /v1/realtime`)**:
   - Pass `?model=<id>`, wait for `session.created`, then send `session.update` with `turn_detection: None` (HA Assist VAD controls turn end).
   - Re-align odd-length PCM chunks onto even 16-bit LE frame boundaries before `ws.send_bytes`.
