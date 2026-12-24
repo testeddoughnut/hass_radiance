@@ -1,0 +1,125 @@
+# Upstream Radiance Improvement Recommendations
+
+Opportunities identified while designing `hass_radiance` against Radiance **v2.12.1**. None of these are hard blockers for `hass_radiance` (each has a clean workaround on the Home Assistant side), but addressing them upstream in Radiance would improve capability discovery, streaming voice parity, and client ergonomics across all Radiance clients.
+
+---
+
+## 1. Expose Speech Recognition (ASR) & Aligner Capabilities in `/v1/models`
+
+**Where:** `core/server/admin.cpp` (`Server::capabilities()`, lines 427–535)
+
+**Current behavior:**
+`Server::capabilities()` reports `audio_generation`, `image_generation`, `video_generation`, `decision`, `embedding`, `rerank`, and `classify`, but does **not** emit capability fields for ASR (`deps_.speech->transcribes()`) or forced alignment (`deps_.speech->aligns()`). As a result, clients inspecting `GET /v1/models` cannot reliably filter for STT models or discover which languages an ASR model supports (even though `SpeechFormat::languages` and `deps_.mm->audio_max_samples()` are already known in C++).
+
+**Recommendation:**
+Add the following fields to `Server::capabilities()` (and propagate through `capabilities-cache` / virtual pool cards):
+- `audio_transcription`: `bool` (`deps_.speech && deps_.speech->transcribes() && deps_.mm && deps_.mm->accepts(MediaKind::Audio)`)
+- `audio_realtime`: `bool` (same + `deps_.mm->audio_max_samples() > 0`)
+- `audio_align`: `bool` (`deps_.speech && deps_.speech->aligns()`)
+- `audio_transcription_languages`: `string[]` (ISO codes from `deps_.speech->languages`, when `audio_transcription` is true)
+
+**Impact on `hass_radiance`:**
+Allows the STT subentry config flow to show *only* actual ASR models and dynamically populate `SpeechToTextEntity.supported_languages` per model instead of relying on a static fallback list.
+
+---
+
+## 2. Support `language` in `WS /v1/audio/speech/stream` (`session.config`)
+
+**Where:** `core/server/speech_stream.cpp` (`kFields`, lines 185–189)
+
+**Current behavior:**
+`POST /v1/audio/speech` (`core/server/audio_gen.cpp`) accepts `"language"` for models whose template has a `{language}` slot, but `speech_stream.cpp` maintains a separate `kFields` allowlist for `session.config` that omits `"language"`. Passing `"language"` in `session.config` returns an error (`'language' is not a field of session.config`).
+
+**Recommendation:**
+Add `"language"` to `kFields` in `speech_stream.cpp` so streaming TTS sessions have full parameter parity with `POST /v1/audio/speech`.
+
+**Impact on `hass_radiance`:**
+Enables forwarding Home Assistant's per-request `language` option during streaming TTS sessions, not just batch HTTP TTS.
+
+---
+
+## 3. Preserve Fleet Lease Failure Reasons on WebSocket Upgrades
+
+**Where:** `core/server/front.cpp` (`Front::forward_socket()`, lines 1679–1689)
+
+**Current behavior:**
+When `lease(...) != Got::Leased` during a WebSocket upgrade (`/v1/realtime`, `/v1/audio/speech/stream`), `Front::forward_socket` discards the `refusal` `HttpResponse` and unconditionally closes the socket with code `1008` and reason `"model '<name>' is not served here"` — even when the model *does* exist but failed to load due to `insufficient_memory`, `load_timeout`, `load_failed`, or auth/queue limits.
+
+**Recommendation:**
+Extract the error `code` / `message` from `refusal` (or send a JSON `error` frame before closing with an appropriate close code such as `1013` for transient `503` / `insufficient_memory` / `load_timeout` vs `1008` for unknown model).
+
+**Impact on `hass_radiance`:**
+Allows Home Assistant to surface accurate errors to users (e.g. "Model failed to load: insufficient VRAM" vs "Model not found") and distinguish retryable transient states from configuration mistakes.
+
+---
+
+## 4. Expose Audio Output Format Metadata in `Server::audio_caps()`
+
+**Where:** `core/server/audio_gen.cpp` (`Server::audio_caps()`, lines 526–543)
+
+**Current behavior:**
+`audio_caps()` exposes `audio_response_formats` (`["wav", "pcm"]`), voices, and max seconds, but does not expose `audio_sample_rate`, `audio_channels`, or whether `WS /v1/audio/speech/stream` / `stream_audio` is supported for that model.
+
+**Recommendation:**
+Add `audio_sample_rate`, `audio_channels`, and `audio_streaming` (or `audio_stream_audio`) to `audio_caps()`.
+
+**Impact on `hass_radiance`:**
+Lets clients inspect audio parameters ahead of time and accurately advertise streaming support on cold/cached model cards.
+
+---
+
+## 5. Export an OpenAPI / JSON Schema Specification for HTTP Routes
+
+**Where:** `core/server/` (e.g. a build-time generator or `GET /openapi.json` endpoint)
+
+**Current behavior:**
+Radiance has strong internal schema discipline for kernel plugins (`abi/rad_op_schemas.h`, `rad-schemas`), and `core/server/oai.cpp` / `audio_gen.cpp` / `server.cpp` already maintain strict field allowlists (`kAcceptedChat`, `kFields`, etc.), plus `dashboard/src/lib/api.ts` defines TypeScript interfaces for `/admin/fleet` and `/stats`. However, there is no machine-readable OpenAPI or JSON Schema specification for the HTTP/WS API.
+
+**Recommendation:**
+Publish a machine-readable OpenAPI 3.1 (or JSON Schema) document covering at least Radiance's native extensions (`/v1/models` `capabilities`, `/admin/fleet`, `/stats`, `/v1/systemone`, `/v1/audio/voices`, `/v1/images/mask`, `/v1/videos`) and validate it in CI alongside the existing dashboard field tests.
+
+**Impact on `hass_radiance`:**
+Makes generating and contract-testing typed clients (Python, TypeScript, ComfyUI, Home Assistant) much easier and prevents silent drift across Radiance releases.
+
+---
+
+## 6. Optional: Push/SSE Fleet State Events
+
+**Where:** `core/server/front.cpp` / `core/fleet/`
+
+**Current behavior:**
+Clients monitoring fleet state (`cold` → `loading` → `open` → `parked`) must poll `GET /admin/fleet` or `GET /v1/models`.
+
+**Recommendation:**
+An optional SSE endpoint (e.g. `GET /admin/fleet/events`) emitting model state transitions and `load_progress` updates would eliminate polling overhead for both the built-in dashboard and external integrations like Home Assistant.
+
+---
+
+## 7. Optional: Compressed Audio Formats (`opus` / `mp3`) for TTS
+
+**Where:** `core/server/audio_gen.cpp` (`kSpeechFormats`)
+
+**Current behavior:**
+`/v1/audio/speech` only outputs uncompressed `wav` and `pcm`.
+
+**Recommendation:**
+Supporting `opus` or `mp3` (optional build dependency or FFmpeg/libopus when available) would reduce bandwidth for remote/Wi-Fi media players and mobile Home Assistant Companion App announcements (uncompressed PCM/WAV remains ideal for low-latency local streaming satellites).
+
+---
+
+## 8. Prefill-Only Cache Pre-Warming (`max_tokens: 0` or Dedicated Warm Route)
+
+**Where:** `core/server/oai.cpp` (line 855, `max_tokens` validation) and `core/server/server.cpp`
+
+**Current behavior:**
+`POST /v1/chat/completions` rejects `max_tokens: 0` (`"must be >= 1, or -1 for no limit"`). Clients that want to pre-warm a system prompt and tool schema into the KV prefix cache (and linear-attention state checkpoints) must send `max_tokens: 1`, which pays for an unnecessary decode step + sampling and requires stripping `reasoning.min_tokens` if configured. Additionally, some model chat templates refuse a system-only `messages` list without a `user` turn.
+
+**Recommendation:**
+Allow `max_tokens: 0` (or a dedicated `POST /v1/chat/completions/warm` endpoint) that:
+1. Renders `messages` (including system-only + `tools`) and runs prompt prefill only,
+2. Populates KV prefix-cache blocks and snapshots linear-attention state at the exact end of the prefix (even without `add_generation_prompt` or a dummy `user` turn),
+3. Skips sampling/decode and returns token counts (`prompt_tokens`, `cached_tokens`) immediately.
+
+**Impact on `hass_radiance`:**
+Makes HA's opt-in prefix-cache pre-warming cleaner, slightly faster, and universally compatible across all chat templates (including Gemma/Mistral templates that reject system-only chat turns).
+
