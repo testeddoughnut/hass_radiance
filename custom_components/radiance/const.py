@@ -1,0 +1,100 @@
+"""Constants for the Radiance integration."""
+
+from __future__ import annotations
+
+import logging
+from typing import Final
+
+DOMAIN: Final = "radiance"
+LOGGER: Final = logging.getLogger(__package__)
+
+# Hub config entry keys
+CONF_URL: Final = "url"
+CONF_API_KEY: Final = "api_key"
+CONF_VERIFY_SSL: Final = "verify_ssl"
+CONF_ENABLE_FLEET_MONITORING: Final = "enable_fleet_monitoring"
+
+DEFAULT_NAME: Final = "Radiance"
+DEFAULT_URL: Final = "http://localhost:8000"
+DEFAULT_VERIFY_SSL: Final = True
+DEFAULT_ENABLE_FLEET_MONITORING: Final = True
+DEFAULT_SCAN_INTERVAL_SECONDS: Final = 30
+DEFAULT_CONNECT_TIMEOUT: Final = 10.0
+DEFAULT_REQUEST_TIMEOUT: Final = 300.0
+
+# Subentry types
+SUBENTRY_CONVERSATION: Final = "conversation"
+SUBENTRY_AI_TASK_DATA: Final = "ai_task_data"
+SUBENTRY_AI_TASK_EVALUATE: Final = "ai_task_evaluate"
+SUBENTRY_TTS: Final = "tts"
+SUBENTRY_STT: Final = "stt"
+
+# Subentry default names
+DEFAULT_CONVERSATION_NAME: Final = "Radiance Conversation"
+DEFAULT_AI_TASK_NAME: Final = "Radiance AI Task"
+DEFAULT_EVALUATION_NAME: Final = "Radiance Evaluation"
+DEFAULT_TTS_NAME: Final = "Radiance TTS"
+DEFAULT_STT_NAME: Final = "Radiance STT"
+
+# Shared subentry keys
+CONF_MODEL: Final = "model"
+CONF_CHAT_MODEL: Final = "chat_model"
+CONF_IMAGE_MODEL: Final = "image_model"
+CONF_MAX_TOKENS: Final = "max_tokens"
+CONF_MAX_HISTORY: Final = "max_history"
+CONF_TEMPERATURE: Final = "temperature"
+CONF_TOP_P: Final = "top_p"
+CONF_THINKING_MODE: Final = "thinking_mode"
+CONF_REASONING_EFFORT: Final = "reasoning_effort"
+CONF_REASONING_MAX_TOKENS: Final = "reasoning_max_tokens"
+CONF_PARALLEL_TOOL_CALLS: Final = "parallel_tool_calls"
+CONF_SEND_SESSION_ID: Final = "send_session_id"
+CONF_PREWARM_MODE: Final = "prewarm_mode"
+
+# Thinking mode options
+THINKING_MODE_DEFAULT: Final = "default"
+THINKING_MODE_OFF: Final = "off"
+THINKING_MODE_EFFORT: Final = "effort"
+
+# Prefix-cache prewarm modes
+PREWARM_MODE_OFF: Final = "off"
+PREWARM_MODE_WHEN_LOADED: Final = "when_loaded"
+PREWARM_MODE_ALWAYS: Final = "always"
+
+# Image generation options
+CONF_IMAGE_SIZE: Final = "image_size"
+CONF_IMAGE_STEPS: Final = "image_steps"
+CONF_IMAGE_GUIDANCE: Final = "image_guidance"
+DEFAULT_IMAGE_SIZE: Final = "auto"
+
+# TTS options
+CONF_VOICE: Final = "voice"
+CONF_INSTRUCTIONS: Final = "instructions"
+CONF_SPLIT_GRANULARITY: Final = "split_granularity"
+CONF_STREAMING: Final = "streaming"
+CONF_TTS_SPEED: Final = "speed"
+CONF_LANGUAGE: Final = "language"
+
+SPLIT_GRANULARITY_CLAUSE: Final = "clause"
+SPLIT_GRANULARITY_SENTENCE: Final = "sentence"
+SPLIT_GRANULARITY_NONE: Final = "none"
+DEFAULT_SPLIT_GRANULARITY: Final = SPLIT_GRANULARITY_CLAUSE
+DEFAULT_TTS_STREAMING: Final = True
+DEFAULT_TTS_SPEED: Final = 1.0
+
+# STT options
+CONF_STT_PROMPT: Final = "prompt"
+CONF_STT_KEYWORDS: Final = "keywords"
+CONF_STT_DELAY: Final = "delay"
+DEFAULT_STT_STREAMING: Final = True
+DEFAULT_STT_DELAY: Final = "low"
+
+# Conversation / LLM defaults
+DEFAULT_MAX_HISTORY: Final = 20
+DEFAULT_PARALLEL_TOOL_CALLS: Final = True
+DEFAULT_SEND_SESSION_ID: Final = True
+DEFAULT_PREWARM_MODE: Final = PREWARM_MODE_OFF
+MAX_TOOL_ITERATIONS: Final = 10
+
+# Domain services
+SERVICE_WARM_CACHE: Final = "warm_cache"
