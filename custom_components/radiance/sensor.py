@@ -112,13 +112,11 @@ class RadianceLoadedModelsSensor(_RadianceHubSensor):
     @override
     def native_value(self) -> int:
         if self.coordinator.data.fleet is not None:
-            return sum(
-                1 for m in self.coordinator.data.fleet.models if m.state == "open"
-            )
+            return sum(1 for m in self.coordinator.data.fleet.models if m.is_resident)
         return sum(
             1
             for m in self.coordinator.data.models.values()
-            if m.parent is None and m.state in ("open", None)
+            if m.parent is None and (m.is_resident or m.state is None)
         )
 
     @property
@@ -199,7 +197,7 @@ class RadianceModelStateSensor(_RadianceHubSensor):
         card = self.coordinator.data.models.get(self._model_id)
         if card is None:
             return None
-        return card.state or "open"
+        return card.state or "resident"
 
     @property
     @override

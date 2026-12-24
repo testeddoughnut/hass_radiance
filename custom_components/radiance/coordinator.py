@@ -131,7 +131,7 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         else:
             for model_id, card in models.items():
                 prev_state = self._last_model_states.get(model_id)
-                if card.state == "open" and prev_state != "open":
+                if card.is_resident and prev_state not in ("resident", "open"):
                     self._model_state_generations[model_id] = (
                         self._model_state_generations.get(model_id, 0) + 1
                     )
@@ -156,19 +156,19 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         return self.data.models.get(model_id)
 
     def is_model_open(self, model_id: str) -> bool:
-        """Return True if the model (or its routed virtual pool target) is open."""
+        """Return True if the model (or its routed virtual pool target) is resident."""
         card = self.data.models.get(model_id)
         if card is not None:
-            if card.state == "open":
+            if card.is_resident:
                 return True
             if card.routes_to and (target := self.data.models.get(card.routes_to)):
-                return target.state == "open"
+                return target.is_resident
             # Single-model servers omit `state` on /v1/models cards
             if card.state is None and self.data.fleet is None:
                 return True
         if self.data.fleet is not None:
             for fm in self.data.fleet.models:
-                if (fm.id == model_id or model_id in fm.aliases) and fm.state == "open":
+                if (fm.id == model_id or model_id in fm.aliases) and fm.is_resident:
                     return True
         return False
 

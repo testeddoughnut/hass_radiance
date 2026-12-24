@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 from typing import TYPE_CHECKING
@@ -34,22 +35,20 @@ async def _run(args: argparse.Namespace) -> int:
     async with aiohttp.ClientSession() as session:
         client = RadianceClient(args.url, session, api_key=args.api_key)
 
-        version = await client.get_version()
+        version, models, health = await client.probe_server()
         print(
-            f"[OK] /version: engine={version.engine} version={version.version} abi={version.abi_version}"
+            f"[OK] probe: engine={version.engine} version={version.version} "
+            f"abi={version.abi_version} health={health.status}"
         )
 
-        health = await client.get_health()
-        print(f"[OK] /health: status={health.status} in_flight={health.in_flight}")
-
-        models = await client.list_models()
         print(f"[OK] /v1/models: {len(models)} model(s)")
         for card in models:
             caps = [k for k, v in card.capabilities.raw.items() if v is True]
             if card.capabilities.decision:
                 caps.append(f"decision={card.capabilities.decision}")
             print(
-                f"     - {card.id} (state={card.state or 'open'}): {', '.join(caps) or 'cold/unknown'}"
+                f"     - {card.id} (state={card.state or 'resident'}): "
+                f"{', '.join(caps) or 'cold/unknown'}"
             )
 
         try:
@@ -112,7 +111,8 @@ async def _run(args: argparse.Namespace) -> int:
                 yield "Everything works."
 
             t2 = time.perf_counter()
-            first_audio_ms: float | None = None
+            first_pcm_ms: float | None = None
+            chunk_count = 0
             buf = bytearray()
             async for chunk in client.stream_speech(
                 args.tts_model,
@@ -121,16 +121,23 @@ async def _run(args: argparse.Namespace) -> int:
                 split_granularity="clause",
                 wrap_wav=True,
             ):
-                if first_audio_ms is None:
-                    first_audio_ms = (time.perf_counter() - t2) * 1000
+                chunk_count += 1
+                if chunk_count == 2 and first_pcm_ms is None:
+                    first_pcm_ms = (time.perf_counter() - t2) * 1000
                 buf.extend(chunk)
             tts_wav_bytes = bytes(buf)
+            wav_sr = (
+                struct.unpack("<I", tts_wav_bytes[24:28])[0]
+                if len(tts_wav_bytes) >= 44
+                else 24000
+            )
             print(
-                f"[OK] WS TTS ({args.tts_model}): TTFA={first_audio_ms or 0:.0f} ms "
-                f"bytes={len(tts_wav_bytes)}"
+                f"[OK] WS TTS ({args.tts_model}): first_pcm={first_pcm_ms or 0:.0f} ms "
+                f"sr={wav_sr}Hz chunks={chunk_count} bytes={len(tts_wav_bytes)}"
             )
 
         if args.stt_model and tts_wav_bytes and len(tts_wav_bytes) > 44:
+            wav_sr = struct.unpack("<I", tts_wav_bytes[24:28])[0]
             pcm_body = tts_wav_bytes[44:]
 
             async def _pcm_chunks() -> AsyncGenerator[bytes]:
@@ -145,7 +152,7 @@ async def _run(args: argparse.Namespace) -> int:
             async for ev in client.stream_transcription(
                 args.stt_model,
                 _pcm_chunks(),
-                sample_rate=24000,
+                sample_rate=wav_sr,
                 language="en",
                 delay="low",
             ):

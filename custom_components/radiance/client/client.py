@@ -253,12 +253,71 @@ class RadianceClient:
 
     # ------------------------------------------------------------------ Discovery & Fleet
 
-    async def get_version(self, *, timeout: float = 10.0) -> ServerVersion:
+    async def get_version(
+        self,
+        *,
+        model: str | None = None,
+        timeout: float = 10.0,
+    ) -> ServerVersion:
         """Fetch server version metadata from GET /version."""
-        data = await self._request_json("GET", "/version", timeout=timeout)
+        params = {"model": model} if model else None
+        data = await self._request_json(
+            "GET", "/version", params=params, timeout=timeout
+        )
         if not isinstance(data, dict):
             raise RadianceError("Unexpected /version response format")
         return ServerVersion.from_dict(data)
+
+    async def probe_server(
+        self, *, timeout: float = 10.0
+    ) -> tuple[ServerVersion, list[ModelCard], HealthStatus]:
+        """Validate connectivity, auth, and fetch version without waking cold models.
+
+        Multi-model Radiance fleets require `?model=` on `GET /version`, so we
+        always check `/health` and `/v1/models` first, then pull `version` from
+        `/admin/fleet`, bare `/version`, or `/version?model=<resident>`.
+        """
+        health = await self.get_health(timeout=timeout)
+        models = await self.list_models(timeout=timeout)
+
+        # Prefer /admin/fleet for version on multi-model servers (never wakes models)
+        try:
+            fleet = await self.get_fleet(timeout=timeout)
+            return (
+                ServerVersion(version=fleet.version, engine="radiance"),
+                models,
+                health,
+            )
+        except RadianceError:
+            pass
+
+        # Single-model servers answer bare GET /version directly
+        try:
+            version = await self.get_version(timeout=timeout)
+            return version, models, health
+        except RadianceError:
+            pass
+
+        # Multi-model server without admin access: query /version on an already-resident model
+        for card in models:
+            if card.is_resident and card.parent is None:
+                try:
+                    version = await self.get_version(model=card.id, timeout=timeout)
+                    return version, models, health
+                except RadianceError:
+                    break
+
+        is_radiance = any(m.owned_by == "radiance" for m in models) or bool(
+            health.models
+        )
+        return (
+            ServerVersion(
+                version="unknown",
+                engine="radiance" if is_radiance else "unknown",
+            ),
+            models,
+            health,
+        )
 
     async def get_health(self, *, timeout: float = 10.0) -> HealthStatus:
         """Fetch health summary from GET /health."""

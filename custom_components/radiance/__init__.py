@@ -127,7 +127,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadianceConfigEntry) -> 
     client = RadianceClient(url, session, api_key=api_key)
 
     try:
-        version = await client.get_version()
+        version, _, _ = await client.probe_server()
     except RadianceAuthError as err:
         raise ConfigEntryAuthFailed(str(err)) from err
     except RadianceConnectionError as err:

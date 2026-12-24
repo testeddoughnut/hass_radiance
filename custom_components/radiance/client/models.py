@@ -59,6 +59,9 @@ class ServerVersion:
         )
 
 
+RESIDENT_STATES = frozenset({"resident", "open"})
+
+
 @dataclass(slots=True)
 class HealthStatus:
     """Response from GET /health."""
@@ -67,6 +70,7 @@ class HealthStatus:
     model: str | None = None
     in_flight: int = 0
     queue_cap: int | None = None
+    models: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_ok(self) -> bool:
@@ -76,11 +80,18 @@ class HealthStatus:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HealthStatus:
         """Parse /health JSON."""
+        raw_models = data.get("models")
+        models = (
+            {str(k): str(v) for k, v in raw_models.items()}
+            if isinstance(raw_models, dict)
+            else {}
+        )
         return cls(
             status=str(data.get("status", "unknown")),
             model=_opt_str(data, "model"),
             in_flight=_opt_int(data, "in_flight") or 0,
             queue_cap=_opt_int(data, "queue_cap"),
+            models=models,
         )
 
 
@@ -305,6 +316,11 @@ class ModelCard:
         name = self.metadata.get("display_name")
         return name if isinstance(name, str) and name.strip() else self.id
 
+    @property
+    def is_resident(self) -> bool:
+        """Return True if the model is currently resident/open in VRAM."""
+        return self.state in RESIDENT_STATES
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelCard:
         """Parse a model object from /v1/models."""
@@ -407,6 +423,11 @@ class FleetModel:
     def load_generation(self) -> tuple[int, int]:
         """Return (loads, restores) tuple for detecting reloads/restores."""
         return (self.loads, self.restores)
+
+    @property
+    def is_resident(self) -> bool:
+        """Return True if the model is currently resident/open."""
+        return self.state in RESIDENT_STATES
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FleetModel:

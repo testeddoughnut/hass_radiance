@@ -145,7 +145,7 @@ def _format_model_label(card: ModelCard) -> str:
     if not card.capabilities.is_known:
         state = card.state or "cold"
         return f"{base} [{state} - capabilities unknown]"
-    if card.state and card.state != "open":
+    if card.state and not card.is_resident:
         return f"{base} [{card.state}]"
     return base
 
@@ -164,7 +164,6 @@ def _matches_kind(card: ModelCard, kind: str) -> bool:
     if kind == "stt":
         return caps.audio_transcription or (
             caps.audio_input
-            and not caps.chat
             and not caps.image_generation
             and not caps.audio_generation
             and caps.decision is None
@@ -189,7 +188,12 @@ def _model_select_options(
         else:
             others.append(card)
 
-    ordered = sorted(matched, key=lambda c: c.id) + sorted(unknown, key=lambda c: c.id)
+    if kind == "chat":
+        matched.sort(key=lambda c: (not c.capabilities.tools, c.id))
+    else:
+        matched.sort(key=lambda c: c.id)
+
+    ordered = matched + sorted(unknown, key=lambda c: c.id)
     if not ordered:
         ordered = sorted(others, key=lambda c: c.id)
 
@@ -221,11 +225,10 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         session = async_get_clientsession(self.hass, verify_ssl=verify_ssl)
         client = RadianceClient(normalized, session, api_key=api_key)
         try:
-            version = await client.get_version(timeout=10.0)
+            version, _, _ = await client.probe_server(timeout=10.0)
             if version.engine.lower() != "radiance":
                 errors["base"] = "not_radiance"
                 return errors, normalized
-            await client.list_models(timeout=10.0)
         except RadianceAuthError:
             errors["base"] = "invalid_auth"
         except RadianceConnectionError:

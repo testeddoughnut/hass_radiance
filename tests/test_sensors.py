@@ -65,7 +65,7 @@ async def test_fleet_sensors_and_restart_detection(
     # Per-model state sensor
     model_state = hass.states.get("sensor.radiance_test_model_qwen4_35b")
     assert model_state is not None
-    assert model_state.state == "open"
+    assert model_state.state == "resident"
     assert model_state.attributes["pinned"] is True
 
     # Simulate Radiance server restart (uptime drops) -> boot_generation increments
@@ -100,4 +100,4 @@ async def test_graceful_degradation_when_fleet_admin_denied(
     # Model state sensors still work from /v1/models
     model_state = hass.states.get("sensor.radiance_test_model_qwen4_35b")
     assert model_state is not None
-    assert model_state.state == "open"
+    assert model_state.state == "resident"

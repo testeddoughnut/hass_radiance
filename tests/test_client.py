@@ -40,16 +40,16 @@ async def client(mock_server: MockRadianceServer) -> AsyncGenerator[RadianceClie
 async def test_discovery_and_fleet(
     client: RadianceClient, mock_server: MockRadianceServer
 ) -> None:
-    ver = await client.get_version()
+    ver, models, health = await client.probe_server()
     assert ver.version == "2.12.1"
     assert ver.engine == "radiance"
-    assert ver.abi_version == 51
 
-    health = await client.get_health()
+    ver_model = await client.get_version(model="qwen4-35b")
+    assert ver_model.abi_version == 51
+
     assert health.is_ok
     assert health.in_flight == 1
 
-    models = await client.list_models()
     by_id = {m.id: m for m in models}
     assert by_id["qwen4-35b"].capabilities.chat is True
     assert by_id["qwen4-35b"].capabilities.tools is True

@@ -9,7 +9,7 @@ Opportunities identified while designing `hass_radiance` against Radiance **v2.1
 **Where:** `core/server/admin.cpp` (`Server::capabilities()`, lines 427–535)
 
 **Current behavior:**
-`Server::capabilities()` reports `audio_generation`, `image_generation`, `video_generation`, `decision`, `embedding`, `rerank`, and `classify`, but does **not** emit capability fields for ASR (`deps_.speech->transcribes()`) or forced alignment (`deps_.speech->aligns()`). As a result, clients inspecting `GET /v1/models` cannot reliably filter for STT models or discover which languages an ASR model supports (even though `SpeechFormat::languages` and `deps_.mm->audio_max_samples()` are already known in C++).
+`Server::capabilities()` reports `audio_generation`, `image_generation`, `video_generation`, `decision`, `embedding`, `rerank`, and `classify`, but does **not** emit capability fields for ASR (`deps_.speech->transcribes()`) or forced alignment (`deps_.speech->aligns()`). In addition, ASR models like `Qwen/Qwen3-ASR-1.7B-hf` report `chat: true` alongside `audio: true`, so clients inspecting `GET /v1/models` cannot reliably distinguish ASR models from audio-input chat models or discover supported languages (even though `SpeechFormat::languages` and `deps_.mm->audio_max_samples()` are already known in C++).
 
 **Recommendation:**
 Add the following fields to `Server::capabilities()` (and propagate through `capabilities-cache` / virtual pool cards):
@@ -122,4 +122,20 @@ Allow `max_tokens: 0` (or a dedicated `POST /v1/chat/completions/warm` endpoint)
 
 **Impact on `hass_radiance`:**
 Makes HA's opt-in prefix-cache pre-warming cleaner, slightly faster, and universally compatible across all chat templates (including Gemma/Mistral templates that reject system-only chat turns).
+
+---
+
+## 9. Answer `GET /version` Directly on `Front` in Multi-Model Fleet Mode
+
+**Where:** `core/server/front.cpp` (`Front::install_routes()`, lines 284–290)
+
+**Current behavior:**
+On a multi-model fleet server (observed on Radiance 2.13.0), `Front::install_routes()` only handles `/v1/models`, `/models`, `/v1/models/*id`, `/health`, `/v1/health`, and `/metrics` directly. `GET /version` is forwarded to a model engine, so calling `GET /version` without `?model=` returns HTTP `400` (`"this server serves several models (...); name one with 'model'"`) — and passing a cold model would wake it.
+
+**Recommendation:**
+Add `/version` to `Front`'s process-level `own` routes so `GET /version` returns `{"version": "...", "engine": "radiance", "abi_version": ...}` directly on both single-model and multi-model servers without requiring a model name or admin permissions.
+
+**Impact on `hass_radiance`:**
+Simplifies initial server discovery and version detection when `/admin/fleet` is restricted or all models are cold.
+
 

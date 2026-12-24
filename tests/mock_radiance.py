@@ -29,7 +29,7 @@ def default_models() -> list[dict[str, Any]]:
             "id": "qwen4-35b",
             "object": "model",
             "owned_by": "radiance",
-            "state": "open",
+            "state": "resident",
             "max_model_len": 131072,
             "metadata": {"display_name": "Qwen 4 35B"},
             "capabilities": {
@@ -70,7 +70,7 @@ def default_models() -> list[dict[str, Any]]:
             "id": "clef-2",
             "object": "model",
             "owned_by": "radiance",
-            "state": "open",
+            "state": "resident",
             "capabilities": {
                 "chat": False,
                 "decision": "clef",
@@ -81,7 +81,7 @@ def default_models() -> list[dict[str, Any]]:
             "id": "ming3-tts",
             "object": "model",
             "owned_by": "radiance",
-            "state": "open",
+            "state": "resident",
             "capabilities": {
                 "chat": False,
                 "audio_generation": True,
@@ -99,9 +99,9 @@ def default_models() -> list[dict[str, Any]]:
             "id": "qwen3-asr",
             "object": "model",
             "owned_by": "radiance",
-            "state": "open",
+            "state": "resident",
             "capabilities": {
-                "chat": False,
+                "chat": True,
                 "audio": True,
             },
         },
@@ -132,7 +132,7 @@ def default_fleet() -> dict[str, Any]:
         "models": [
             {
                 "id": "qwen4-35b",
-                "state": "open",
+                "state": "resident",
                 "aliases": ["chat"],
                 "tp": 1,
                 "cards": [0],
@@ -160,7 +160,7 @@ def default_fleet() -> dict[str, Any]:
             },
             {
                 "id": "ming3-tts",
-                "state": "open",
+                "state": "resident",
                 "tp": 1,
                 "cards": [0],
                 "pinned": False,
@@ -171,7 +171,7 @@ def default_fleet() -> dict[str, Any]:
             },
             {
                 "id": "qwen3-asr",
-                "state": "open",
+                "state": "resident",
                 "tp": 1,
                 "cards": [0],
                 "pinned": False,
@@ -287,6 +287,18 @@ class MockRadianceServer:
             self._site = None
 
     async def _handle_version(self, request: web.Request) -> web.Response:
+        # Mirror Radiance multi-model Front: bare /version requires ?model=
+        if len(self.models) > 1 and not request.query.get("model"):
+            names = ", ".join(m["id"] for m in self.models)
+            return web.json_response(
+                {
+                    "error": {
+                        "message": f"this server serves several models ({names}); name one with `model`",
+                        "type": "invalid_request_error",
+                    }
+                },
+                status=400,
+            )
         return web.json_response(
             {
                 "version": self.version,
