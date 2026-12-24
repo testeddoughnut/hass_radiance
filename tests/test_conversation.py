@@ -258,17 +258,33 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     assert cold_state is not None
     assert cold_state.attributes["cache_warmed"] is False
 
+    # Diagnostic binary_sensor mirrors cache_warmed state on each conversation device
+    primary_bs = hass.states.get("binary_sensor.primary_voice_prefix_cache_warmed")
+    assert primary_bs is not None
+    assert primary_bs.state == "on"
+    assert primary_bs.attributes["cache_prompt_tokens"] == 120
+
+    cold_bs = hass.states.get("binary_sensor.cold_voice_prefix_cache_warmed")
+    assert cold_bs is not None
+    assert cold_bs.state == "off"
+
     # Simulate Radiance server restart (uptime drops) -> cache_warmed flips False until re-warmed
     mock_radiance.fleet["uptime_s"] = 5.0
     await entry.runtime_data.coordinator.async_refresh()
     restarted_state = hass.states.get("conversation.primary_voice")
     assert restarted_state is not None
     assert restarted_state.attributes["cache_warmed"] is False
+    restarted_bs = hass.states.get("binary_sensor.primary_voice_prefix_cache_warmed")
+    assert restarted_bs is not None
+    assert restarted_bs.state == "off"
 
     assert await primary.async_warm_cache(force=False) is True
     rewarmed_state = hass.states.get("conversation.primary_voice")
     assert rewarmed_state is not None
     assert rewarmed_state.attributes["cache_warmed"] is True
+    rewarmed_bs = hass.states.get("binary_sensor.primary_voice_prefix_cache_warmed")
+    assert rewarmed_bs is not None
+    assert rewarmed_bs.state == "on"
 
     # Manual radiance.warm_cache service forces a warm even when already cached
     before = len(mock_radiance.chat_requests)

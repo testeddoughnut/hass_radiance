@@ -37,6 +37,8 @@ from .const import (
 from .coordinator import RadianceCoordinator
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from homeassistant.core import HomeAssistant, ServiceCall
     from homeassistant.helpers.typing import ConfigType
 
@@ -62,6 +64,17 @@ WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(
 
 
 @dataclass(slots=True)
+class WarmCacheStatus:
+    """Tracked prefix-cache warm metadata for one conversation subentry."""
+
+    warm_gen: tuple[int, tuple[int, int]] | None = None
+    last_warmed_at: str | None = None
+    prompt_tokens: int | None = None
+    duration_ms: int | None = None
+    device_id: str | None = None
+
+
+@dataclass(slots=True)
 class RadianceRuntimeData:
     """Runtime objects stored on a Radiance ConfigEntry."""
 
@@ -72,6 +85,25 @@ class RadianceRuntimeData:
     conversation_entities: dict[str, RadianceConversationEntity] = field(
         default_factory=dict
     )
+    warm_status: dict[str, WarmCacheStatus] = field(default_factory=dict)
+    _warm_listeners: dict[str, set[Callable[[], None]]] = field(default_factory=dict)
+
+    def add_warm_listener(
+        self, subentry_id: str, listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Subscribe to warm-status updates for a conversation subentry."""
+        listeners = self._warm_listeners.setdefault(subentry_id, set())
+        listeners.add(listener)
+
+        def _unsub() -> None:
+            listeners.discard(listener)
+
+        return _unsub
+
+    def notify_warm_update(self, subentry_id: str) -> None:
+        """Notify listeners that warm status for a conversation subentry changed."""
+        for listener in list(self._warm_listeners.get(subentry_id, ())):
+            listener()
 
 
 type RadianceConfigEntry = ConfigEntry[RadianceRuntimeData]

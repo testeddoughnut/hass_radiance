@@ -20,6 +20,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers.json import json_dumps
 from homeassistant.util import dt as dt_util
 
+from . import WarmCacheStatus
 from .client import RadianceError
 from .const import (
     CONF_PREWARM_MODE,
@@ -77,15 +78,17 @@ class RadianceConversationEntity(
                 conversation.ConversationEntityFeature.CONTROL
             )
         self._last_warm_key: str | None = None
-        self._last_warm_gen: tuple[int, tuple[int, int]] | None = None
-        self._last_warmed_at: str | None = None
-        self._last_warm_prompt_tokens: int | None = None
-        self._last_warm_duration_ms: int | None = None
-        self._last_warm_device_id: str | None = None
         self._last_llm_context: llm.LLMContext | None = None
         self._last_extra_system_prompt: str | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
         self._unsub_coordinator: Any = None
+
+    @property
+    def _warm_status(self) -> WarmCacheStatus:
+        """Return the shared warm-cache status object for this subentry."""
+        return self.entry.runtime_data.warm_status.setdefault(
+            self.subentry.subentry_id, WarmCacheStatus()
+        )
 
     @property
     @override
@@ -100,7 +103,8 @@ class RadianceConversationEntity(
     @property
     def is_cache_warmed(self) -> bool:
         """Return True if the prefix cache is warmed for the current server/model load."""
-        if self._last_warm_gen is None:
+        status = self._warm_status
+        if status.warm_gen is None:
             return False
         coordinator = self.entry.runtime_data.coordinator
         if not coordinator.is_model_open(self.model_id):
@@ -110,25 +114,26 @@ class RadianceConversationEntity(
             coord_data.boot_generation,
             coord_data.model_generations.get(self.model_id, (0, 0)),
         )
-        return self._last_warm_gen == current_gen
+        return status.warm_gen == current_gen
 
     @property
     @override
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose prefix-cache pre-warming status on the conversation entity."""
+        status = self._warm_status
         attrs: dict[str, Any] = {
             "model": self.model_id,
             "prewarm_mode": self._prewarm_mode,
             "cache_warmed": self.is_cache_warmed,
         }
-        if self._last_warmed_at is not None:
-            attrs["cache_last_warmed"] = self._last_warmed_at
-        if self._last_warm_prompt_tokens is not None:
-            attrs["cache_prompt_tokens"] = self._last_warm_prompt_tokens
-        if self._last_warm_duration_ms is not None:
-            attrs["cache_warm_ms"] = self._last_warm_duration_ms
-        if self._last_warm_device_id is not None:
-            attrs["cache_warm_device_id"] = self._last_warm_device_id
+        if status.last_warmed_at is not None:
+            attrs["cache_last_warmed"] = status.last_warmed_at
+        if status.prompt_tokens is not None:
+            attrs["cache_prompt_tokens"] = status.prompt_tokens
+        if status.duration_ms is not None:
+            attrs["cache_warm_ms"] = status.duration_ms
+        if status.device_id is not None:
+            attrs["cache_warm_device_id"] = status.device_id
         return attrs
 
     @override
@@ -330,17 +335,19 @@ class RadianceConversationEntity(
             ) from err
 
         self._last_warm_key = digest
-        self._last_warm_gen = (boot_gen, model_gen)
-        self._last_warmed_at = dt_util.utcnow().isoformat()
-        self._last_warm_prompt_tokens = resp.usage.prompt_tokens if resp.usage else None
-        self._last_warm_duration_ms = round((time.perf_counter() - started) * 1000)
-        self._last_warm_device_id = warm_context.device_id
+        status = self._warm_status
+        status.warm_gen = (boot_gen, model_gen)
+        status.last_warmed_at = dt_util.utcnow().isoformat()
+        status.prompt_tokens = resp.usage.prompt_tokens if resp.usage else None
+        status.duration_ms = round((time.perf_counter() - started) * 1000)
+        status.device_id = warm_context.device_id
         self.async_write_ha_state()
+        self.entry.runtime_data.notify_warm_update(self.subentry.subentry_id)
         LOGGER.debug(
             "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
             self.entity_id,
             model,
-            self._last_warm_prompt_tokens,
+            status.prompt_tokens,
             resp.usage.cached_tokens if resp.usage else None,
         )
         return True

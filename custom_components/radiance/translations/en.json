@@ -184,6 +184,9 @@
     "binary_sensor": {
       "server_health": {
         "name": "Server health"
+      },
+      "cache_warmed": {
+        "name": "Prefix cache warmed"
       }
     },
     "sensor": {
