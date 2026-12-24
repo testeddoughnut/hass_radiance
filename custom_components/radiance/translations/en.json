@@ -311,18 +311,16 @@
           "sections": {
             "speech_settings": {
               "name": "Streaming & speech settings",
-              "description": "Configure WebSocket streaming, text splitting, speech rate, and batch language.",
+              "description": "Configure WebSocket streaming, text splitting, and batch language.",
               "data": {
                 "streaming": "Low-latency WebSocket streaming",
                 "split_granularity": "Text split granularity",
-                "speed": "Speech speed",
                 "language": "Language (batch mode)"
               },
               "data_description": {
                 "streaming": "Stream synthesized audio as text arrives from the LLM. Disable to synthesize complete responses over HTTP.",
                 "split_granularity": "How Radiance chunks text before synthesis. Clause minimizes time-to-first-audio; Sentence preserves longer phrasing.",
-                "speed": "Speech rate multiplier (1.0 is normal speed). Only sent to Radiance when different from 1.0.",
-                "language": "Optional language code for non-streaming HTTP TTS calls. Ignored during WebSocket streaming."
+                "language": "Optional language code for non-streaming HTTP TTS on models with an explicit language slot. Leave blank for models that detect language from input text; ignored during WebSocket streaming."
               }
             }
           }

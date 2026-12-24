@@ -5,12 +5,14 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
+from homeassistant.components import tts
 from homeassistant.components.tts import (
     DOMAIN as TTS_DOMAIN,
     TextToSpeechCommonOption,
     TTSAudioRequest,
 )
 from homeassistant.config_entries import ConfigSubentryData
+from homeassistant.setup import async_setup_component
 
 from custom_components.radiance.const import (
     CONF_INSTRUCTIONS,
@@ -201,3 +203,64 @@ async def test_tts_does_not_wake_cold_model_on_setup(
     voices_after = entity.async_get_supported_voices("en-US")
     assert voices_after is not None
     assert [v.voice_id for v in voices_after] == ["narrator", "US_Emma"]
+
+
+async def test_tts_speech_manager_create_stream_streaming_and_batch(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """TTS entities work end-to-end through HA's SpeechManager (tts.async_create_stream)."""
+    assert await async_setup_component(hass, "http", {})
+    assert await async_setup_component(hass, TTS_DOMAIN, {TTS_DOMAIN: []})
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Streaming Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "narrator",
+                CONF_STREAMING: True,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="HTTP Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "US_Emma",
+                CONF_STREAMING: False,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    # Streaming engine through SpeechManager (validates entity.name is non-None)
+    stream = tts.async_create_stream(
+        hass,
+        engine="tts.streaming_voice",
+        language="en-US",
+    )
+
+    async def _llm_stream() -> AsyncGenerator[str]:
+        yield "Kitchen lights are on. "
+        yield "Have a great night."
+
+    stream.async_set_message_stream(_llm_stream())
+    stream_bytes = b"".join([chunk async for chunk in stream.async_stream_result()])
+    assert stream_bytes[:4] == b"RIFF"
+    assert len(stream_bytes) > 44
+
+    # Batch engine through SpeechManager
+    batch_stream = tts.async_create_stream(
+        hass,
+        engine="tts.http_voice",
+        language="en-US",
+    )
+    batch_stream.async_set_message("Good morning.")
+    batch_bytes = b"".join(
+        [chunk async for chunk in batch_stream.async_stream_result()]
+    )
+    assert batch_bytes[:4] == b"RIFF"
+    assert len(batch_bytes) > 44

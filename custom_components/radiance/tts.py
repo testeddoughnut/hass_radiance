@@ -25,10 +25,8 @@ from .const import (
     CONF_MODEL,
     CONF_SPLIT_GRANULARITY,
     CONF_STREAMING,
-    CONF_TTS_SPEED,
     CONF_VOICE,
     DEFAULT_SPLIT_GRANULARITY,
-    DEFAULT_TTS_SPEED,
     DEFAULT_TTS_STREAMING,
     LOGGER,
     SUBENTRY_TTS,
@@ -103,6 +101,9 @@ async def async_setup_entry(
 class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
     """Radiance Text-to-Speech entity with low-latency WebSocket streaming."""
 
+    # SpeechManager._async_get_tts_audio requires entity.name to be non-None,
+    # matching HA Core's subentry-based TTS entities (openai_conversation, litellm).
+    _attr_has_entity_name = False
     _attr_default_language = "en-US"
     _attr_supported_languages = SUPPORTED_LANGUAGES
     _attr_supported_options = SUPPORTED_OPTIONS
@@ -114,6 +115,7 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
     ) -> None:
         """Initialize the TTS entity."""
         super().__init__(entry, subentry, model_key=CONF_MODEL)
+        self._attr_name = subentry.title
         self._voices: list[Voice] = []
         self._voices_fetched = False
         self._voices_task: asyncio.Task[None] | None = None
@@ -234,11 +236,6 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
             return None
         return self._render_configured_instructions()
 
-    def _resolve_speed(self) -> float | None:
-        raw = self.subentry.data.get(CONF_TTS_SPEED, DEFAULT_TTS_SPEED)
-        speed = float(raw) if raw is not None else DEFAULT_TTS_SPEED
-        return None if speed == 1.0 else speed
-
     def _resolve_split_granularity(self) -> str:
         return str(
             self.subentry.data.get(CONF_SPLIT_GRANULARITY, DEFAULT_SPLIT_GRANULARITY)
@@ -257,7 +254,6 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
         voice = self._resolve_voice(request.options)
         instructions = self._resolve_instructions(request.options)
         split_granularity = self._resolve_split_granularity()
-        speed = self._resolve_speed()
 
         async def _data_gen() -> AsyncGenerator[bytes]:
             try:
@@ -267,7 +263,6 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
                     voice=voice,
                     instructions=instructions,
                     split_granularity=split_granularity,
-                    speed=speed,
                     wrap_wav=True,
                 ):
                     yield chunk
@@ -297,7 +292,6 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
                 voice=self._resolve_voice(options),
                 instructions=self._resolve_instructions(options),
                 language=lang_param,
-                speed=self._resolve_speed(),
                 split_granularity=self._resolve_split_granularity(),
                 response_format="wav",
             )

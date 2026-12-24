@@ -104,7 +104,6 @@ CONF_VOICE: Final = "voice"
 CONF_INSTRUCTIONS: Final = "instructions"
 CONF_SPLIT_GRANULARITY: Final = "split_granularity"
 CONF_STREAMING: Final = "streaming"
-CONF_TTS_SPEED: Final = "speed"
 CONF_LANGUAGE: Final = "language"
 
 SPLIT_GRANULARITY_CLAUSE: Final = "clause"
@@ -112,7 +111,6 @@ SPLIT_GRANULARITY_SENTENCE: Final = "sentence"
 SPLIT_GRANULARITY_NONE: Final = "none"
 DEFAULT_SPLIT_GRANULARITY: Final = SPLIT_GRANULARITY_CLAUSE
 DEFAULT_TTS_STREAMING: Final = True
-DEFAULT_TTS_SPEED: Final = 1.0
 
 # STT options
 CONF_STT_LANGUAGE_MODE: Final = "language_mode"

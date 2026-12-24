@@ -91,7 +91,6 @@ from .const import (
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
     CONF_TOP_P,
-    CONF_TTS_SPEED,
     CONF_URL,
     CONF_VOICE,
     DEFAULT_AI_TASK_NAME,
@@ -111,7 +110,6 @@ from .const import (
     DEFAULT_STT_NAME,
     DEFAULT_STT_STREAMING,
     DEFAULT_TTS_NAME,
-    DEFAULT_TTS_SPEED,
     DEFAULT_TTS_STREAMING,
     DEFAULT_URL,
     DOMAIN,
@@ -181,7 +179,6 @@ _TTS_SECTION_MAP: dict[str, tuple[str, ...]] = {
     SECTION_SPEECH_SETTINGS: (
         CONF_STREAMING,
         CONF_SPLIT_GRANULARITY,
-        CONF_TTS_SPEED,
         CONF_LANGUAGE,
     ),
 }
@@ -1404,16 +1401,6 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
                                 CONF_SPLIT_GRANULARITY,
                                 default=DEFAULT_SPLIT_GRANULARITY,
                             ): _split_granularity_selector(),
-                            probatio.Optional(
-                                CONF_TTS_SPEED, default=DEFAULT_TTS_SPEED
-                            ): NumberSelector(
-                                NumberSelectorConfig(
-                                    min=0.25,
-                                    max=4.0,
-                                    step=0.05,
-                                    mode=NumberSelectorMode.BOX,
-                                )
-                            ),
                             probatio.Optional(CONF_LANGUAGE): TextSelector(
                                 TextSelectorConfig(type=TextSelectorType.TEXT)
                             ),
