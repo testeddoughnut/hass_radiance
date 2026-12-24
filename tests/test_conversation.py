@@ -246,10 +246,29 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     primary = entry.runtime_data.conversation_entities["conversation.primary_voice"]
     assert await primary.async_warm_cache(force=False) is False
 
-    # Simulate Radiance server restart (uptime drops) -> next warm runs again!
+    # Entity attributes show warmed state, prompt token count, and timestamp
+    primary_state = hass.states.get("conversation.primary_voice")
+    assert primary_state is not None
+    assert primary_state.attributes["cache_warmed"] is True
+    assert primary_state.attributes["cache_prompt_tokens"] == 120
+    assert primary_state.attributes["cache_last_warmed"] is not None
+    assert isinstance(primary_state.attributes["cache_warm_ms"], int)
+
+    cold_state = hass.states.get("conversation.cold_voice")
+    assert cold_state is not None
+    assert cold_state.attributes["cache_warmed"] is False
+
+    # Simulate Radiance server restart (uptime drops) -> cache_warmed flips False until re-warmed
     mock_radiance.fleet["uptime_s"] = 5.0
     await entry.runtime_data.coordinator.async_refresh()
+    restarted_state = hass.states.get("conversation.primary_voice")
+    assert restarted_state is not None
+    assert restarted_state.attributes["cache_warmed"] is False
+
     assert await primary.async_warm_cache(force=False) is True
+    rewarmed_state = hass.states.get("conversation.primary_voice")
+    assert rewarmed_state is not None
+    assert rewarmed_state.attributes["cache_warmed"] is True
 
     # Manual radiance.warm_cache service forces a warm even when already cached
     before = len(mock_radiance.chat_requests)
@@ -277,3 +296,6 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     assert await primary.async_warm_cache(force=False) is True
     warm_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
     assert "You are in the Kitchen." in warm_sys
+    sat_state = hass.states.get("conversation.primary_voice")
+    assert sat_state is not None
+    assert sat_state.attributes["cache_warm_device_id"] == "sat-device-1"
