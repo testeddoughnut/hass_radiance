@@ -1,12 +1,12 @@
 # Radiance for Home Assistant
 
-A multipurpose HACS custom component for Home Assistant (**2026.12+**) that connects directly to a [Radiance](https://codeberg.org/StillDeadcode/radiance) inference server using a lightweight native async `aiohttp` client.
+A multipurpose custom integration for Home Assistant (**2026.12+**) that connects directly to a [Radiance](https://codeberg.org/StillDeadcode/radiance) inference server using a lightweight native async `aiohttp` client.
 
-Replace separate OpenAI, Ollama, Wyoming, and local-LLM integrations with a single Radiance hub providing end-to-end streaming voice and AI capabilities plus basic GPU/fleet monitoring.
+Replace separate OpenAI, Ollama, Wyoming, and local-LLM integrations with a single Radiance server integration providing end-to-end streaming voice and AI capabilities plus basic GPU/fleet monitoring.
 
 ## Features
 
-- **Single Hub + Subentry Architecture:** Configure your Radiance server once, then add any combination of subentries per model (supports multi-model fleets, virtual pool IDs, aliases, and cold/unloaded models).
+- **Single Server + Subentry Architecture:** Configure your Radiance server once, then add any combination of subentries per model (supports multi-model fleets, virtual pool IDs, aliases, and cold/unloaded models).
 - **Streaming Conversation (`conversation`):**
   - Token-by-token SSE streaming (`POST /v1/chat/completions`) piped straight into Home Assistant Assist TTS.
   - Separated `thinking_content` (not spoken aloud), thinking effort & token-budget controls, streamed HA `llm.API` tool calling, vision/PDF attachments, and `X-Session-Id` prefix/vision cache reuse.
@@ -24,13 +24,68 @@ Replace separate OpenAI, Ollama, Wyoming, and local-LLM integrations with a sing
 - **Basic Fleet & GPU Monitoring (`binary_sensor`, `sensor`):**
   - Server health, loaded model count, requests in flight, uptime, per-model state (`cold`/`loading`/`open`/`parked`), and per-GPU VRAM, utilization, temperature, and power via `/admin/fleet` (degrades gracefully if `/admin/fleet` is unauthorized or disabled).
 
-## Installation (HACS)
+## Installation
 
-1. In Home Assistant, open **HACS → Integrations → ⋮ → Custom repositories**.
-2. Add this repository URL with category **Integration**.
-3. Install **Radiance** and restart Home Assistant.
-4. Go to **Settings → Devices & Services → Add Integration → Radiance** and enter your server URL (e.g. `http://radiance.local:8000`) and optional API key.
-5. Open the Radiance hub entry and add subentries for **Conversation**, **AI Task**, **Decision / Evaluation**, **Text-to-Speech**, and **Speech-to-Text**.
+### 1. Install via Home Assistant Marketplace
+
+Click the badge below to open this repository directly in Home Assistant's built-in **Marketplace** and install **Radiance**:
+
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=testeddoughnut&repository=hass_radiance&category=integration)
+
+<details>
+<summary>Manual installation steps</summary>
+
+1. In Home Assistant, go to **Settings → Marketplace**.
+2. Click **Add from link**, paste `https://github.com/testeddoughnut/hass_radiance`, and select category **Integration**.
+3. Open **Radiance** and click **Install**.
+
+*(On a fresh install in Home Assistant 2026.12+, Marketplace loads the integration immediately — no restart is required. Future updates still prompt for a restart.)*
+
+</details>
+
+### 2. Set Up Your Radiance Server
+
+Click the badge below to start adding the integration (or go to **Settings → Devices & services → Add integration → Radiance**):
+
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=radiance)
+
+1. Enter your Radiance server URL (e.g. `http://radiance.local:8000`) and optional API key.
+2. Open the new **Radiance** server entry and add subentries for **Conversation**, **AI Task**, **Decision / Evaluation**, **Text-to-Speech**, and **Speech-to-Text**.
+
+#### Recommended `radiance.yaml` Settings for Low-Latency Assist
+
+Home Assistant sends a large, mostly static system prompt and tool schema on every Assist turn. Tuning your primary voice/chat model in `radiance.yaml` for long-lived prefix caching and tighter prefix matching keeps time-to-first-token near instant:
+
+```yaml
+models:
+  my-assist-model:
+    model: /path/to/model.rad
+
+    # Long-lived prefix caching
+    pin: true                                          # Multi-model fleets: keep resident in VRAM
+    prefix-cache-ttl: 0                                # Never expire idle prompts (default: 3600s)
+    prefix-cache-mib: 4096                             # Host RAM tier for evicted KV blocks & checkpoints
+    prefix-cache-save: /var/lib/radiance/assist.cache  # Persist cache across graceful restarts/unloads
+
+    # Improved prefix matching (especially for hybrid / linear-attention models & drafters)
+    prefix-resume: nearest                             # Resume from the deepest matching snapshot
+    prefill-tail-snapshot: on                          # Snapshot right at the end of a prompt
+    checkpoint-interval: 1024                          # Finer linear-state resume points (default: 2048)
+    checkpoint-dtype: bf16                             # ~2x snapshot capacity in host RAM (live state stays f32)
+    checkpoint-draft-window: true                      # Include block drafter sliding-window KV in checkpoints
+```
+
+- **Long-lived prefix caching:**
+  - `prefix-cache-ttl: 0` stops Radiance from expiring your cached Home Assistant system prompt and tool definitions after the default 1 hour (`3600` s) of quiet time; entries stay cached until memory is actually needed.
+  - `prefix-cache-mib` offloads evicted KV blocks and checkpoints to host RAM instead of discarding them (also required for `prefix-cache-save`).
+  - `prefix-cache-save` saves the host tier and checkpoints on graceful stop/unload and restores them on the next start (raise your service/container stop timeout so the write finishes cleanly). On non-pinned models, you can instead pair `prefix-cache-save` with a non-zero `prefix-cache-ttl` and `prefix-cache-ttl-stop: true` to unload and save the cache when idle rather than expiring it.
+  - `pin: true` (in multi-model fleets) prevents other models from evicting your primary Assist model and dropping its resident VRAM prefix cache.
+- **Improved prefix matching:**
+  - `prefix-resume: nearest` (default `exact`) resumes from the deepest matching snapshot rather than only cold-prefill chunk boundaries, avoiding up to a full chunk of redundant re-prefill per turn.
+  - `prefill-tail-snapshot: on` (default `on`; keep enabled even if starting from a throughput-tuned sample config that disables it) places a linear-attention snapshot at the end of the prompt so the next turn resumes right after your warmed prefix.
+  - `checkpoint-interval` (default `2048`) controls linear-attention checkpoint spacing — lowering it to `512`–`1024` reduces re-prefill when the prompt diverges partway through. Leave `checkpoint-slots` enabled (`auto`, or cap to e.g. `32` on very large models if `auto` pins too much host RAM — never `0` if you want linear-attention prefix reuse), and use `checkpoint-dtype: bf16` (or `f16`) to roughly double snapshot capacity.
+  - `checkpoint-draft-window: true` stores a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling for the drafter.
+  - Keep dynamic values (such as rapidly changing timestamps or sensors) out of your Home Assistant **Conversation** and **STT** prompt templates — any token change invalidates the prefix cache from that point onward.
 
 ## Prefix-Cache Pre-Warming
 
