@@ -385,7 +385,7 @@
               "data_description": {
                 "prompt": "Optional context or spelling hints sent to the speech model. Supports Home Assistant Jinja templates; avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
                 "keywords": "Specific names, places, or terms to bias transcription toward.",
-                "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. New setups include persons by default; keeping this list focused reduces silence hallucinations."
+                "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. Labels expand to all tagged areas, devices, and entities; use **Exclude target** below to omit specific items from selected labels. New setups include persons by default; keeping this list focused reduces silence hallucinations."
               }
             }
           }
