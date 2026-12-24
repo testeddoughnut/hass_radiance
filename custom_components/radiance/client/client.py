@@ -824,8 +824,7 @@ class RadianceClient:
         session_ready = asyncio.Event()
         commit_sent = False
         commit_skipped_too_short = False
-        commit_acked = False
-        commit_empty_error = False
+        fence_received = False
 
         async def _send_audio() -> None:
             nonlocal commit_sent, commit_skipped_too_short
@@ -848,6 +847,10 @@ class RadianceClient:
             if total_bytes >= min_commit_bytes:
                 commit_sent = True
                 await ws.send_json({"type": "input_audio_buffer.commit"})
+                # FIFO fence: once `input_audio_buffer.cleared` arrives, every
+                # preceding `committed` event (auto-splits + final commit) has
+                # already been delivered on the server's session thread.
+                await ws.send_json({"type": "input_audio_buffer.clear"})
             else:
                 commit_skipped_too_short = True
                 await ws.close()
@@ -894,8 +897,10 @@ class RadianceClient:
                         item_id = event.get("item_id")
                         if isinstance(item_id, str):
                             pending_committed.add(item_id)
-                        if commit_sent:
-                            commit_acked = True
+                    elif ev_type == "input_audio_buffer.cleared":
+                        fence_received = True
+                        if not pending_committed:
+                            break
                     elif ev_type == "conversation.item.input_audio_transcription.delta":
                         item_id = event.get("item_id")
                         delta_text = event.get("delta")
@@ -936,11 +941,7 @@ class RadianceClient:
                                 active_item_id = None
                         if isinstance(transcript, str) and transcript.strip():
                             completed_turns.append(transcript.strip())
-                        if (
-                            commit_sent
-                            and (commit_acked or commit_empty_error)
-                            and not pending_committed
-                        ):
+                        if fence_received and not pending_committed:
                             break
                     elif (
                         ev_type == "conversation.item.input_audio_transcription.failed"
@@ -975,9 +976,6 @@ class RadianceClient:
                             err_code == "input_audio_buffer_commit_empty"
                             and commit_sent
                         ):
-                            commit_empty_error = True
-                            if not pending_committed:
-                                break
                             continue
                         raise RadianceWebSocketError(
                             err_msg, code=err_code, param=err_param

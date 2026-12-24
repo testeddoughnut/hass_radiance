@@ -88,6 +88,7 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "--strict-markers",
     "-p", "no:pytest_socket",
+    "-p", "no:respx",
 ]
 markers = [
     "live: integration tests requiring a live Radiance server",
