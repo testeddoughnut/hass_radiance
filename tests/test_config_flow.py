@@ -148,10 +148,12 @@ async def test_subentry_flows_all_five_types(
             CONF_NAME: "Home AI Task",
             CONF_CHAT_MODEL: "qwen4-35b",
             CONF_IMAGE_MODEL: "qwen-image",
+            CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
         },
     )
     assert task_res["type"] is FlowResultType.CREATE_ENTRY
     assert task_res["data"][CONF_IMAGE_MODEL] == "qwen-image"
+    assert task_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
 
     # Evaluation subentry
@@ -195,10 +197,12 @@ async def test_subentry_flows_all_five_types(
             CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
             CONF_STT_PRESEED_AREAS_FLOORS: True,
             CONF_STT_PRESEED_PERSONS: True,
+            CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
     assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] is True
     assert stt_res["data"][CONF_STT_PRESEED_AREAS_FLOORS] is True
     assert stt_res["data"][CONF_STT_PRESEED_PERSONS] is True
+    assert stt_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()

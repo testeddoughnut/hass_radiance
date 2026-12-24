@@ -143,6 +143,26 @@ STEP_REAUTH_DATA_SCHEMA = probatio.Schema(
 )
 
 
+def _prewarm_mode_selector() -> SelectSelector:
+    """Return the shared prefix-cache pre-warming policy selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                SelectOptionDict(value=PREWARM_MODE_OFF, label="Off"),
+                SelectOptionDict(
+                    value=PREWARM_MODE_WHEN_LOADED,
+                    label="When model is loaded",
+                ),
+                SelectOptionDict(
+                    value=PREWARM_MODE_ALWAYS,
+                    label="Always (wake on restart/startup)",
+                ),
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
 def _format_model_label(card: ModelCard) -> str:
     """Format a user-friendly label for a Radiance model card."""
     base = card.display_name
@@ -548,22 +568,7 @@ class RadianceConversationSubentryFlow(_BaseRadianceSubentryFlow):
                 ): BooleanSelector(),
                 probatio.Required(
                     CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(value=PREWARM_MODE_OFF, label="Off"),
-                            SelectOptionDict(
-                                value=PREWARM_MODE_WHEN_LOADED,
-                                label="When model is loaded",
-                            ),
-                            SelectOptionDict(
-                                value=PREWARM_MODE_ALWAYS,
-                                label="Always (wake on restart/startup)",
-                            ),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
+                ): _prewarm_mode_selector(),
             }
         )
 
@@ -694,6 +699,9 @@ class RadianceAITaskSubentryFlow(_BaseRadianceSubentryFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
+                probatio.Required(
+                    CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
+                ): _prewarm_mode_selector(),
             }
         )
 
@@ -928,6 +936,9 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
+                probatio.Required(
+                    CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
+                ): _prewarm_mode_selector(),
             }
         )
 

@@ -8,6 +8,7 @@ from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import ai_task, conversation
+from homeassistant.components.ai_task.const import DEFAULT_SYSTEM_PROMPT
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
@@ -27,7 +28,12 @@ from .const import (
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
 )
-from .entity import RadianceBaseLLMEntity
+from .entity import (
+    PrewarmPayload,
+    RadianceBaseLLMEntity,
+    RadiancePrewarmEntity,
+    async_render_chat_log_prewarm,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigSubentry
@@ -150,8 +156,8 @@ def _parse_systemone_answer(
     )
 
 
-class RadianceAITaskEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
-    """Radiance AI Task entity supporting data and image generation."""
+class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
+    """Radiance AI Task entity supporting data, image generation, and pre-warming."""
 
     def __init__(
         self,
@@ -180,6 +186,31 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
         return None
 
     @override
+    async def _async_build_prewarm_payload(
+        self,
+        *,
+        device_id: str | None = None,
+    ) -> PrewarmPayload:
+        """Render the system prompt and tools used by AI Task data generation."""
+        options = self.subentry.data
+        warm_context = llm.LLMContext(
+            platform=self.platform.domain,
+            context=None,
+            language=None,
+            assistant=ai_task.DOMAIN,
+            device_id=device_id,
+            agent_id=self.entity_id,
+        )
+        return await async_render_chat_log_prewarm(
+            self.hass,
+            warm_context,
+            llm_hass_api=options.get(CONF_LLM_HASS_API),
+            prompt=DEFAULT_SYSTEM_PROMPT,
+            extra_system_prompt=None,
+            options=options,
+        )
+
+    @override
     async def _async_generate_data(
         self,
         task: ai_task.GenDataTask,
@@ -194,13 +225,13 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
                 llm.LLMContext(
                     platform=self.platform.domain,
                     context=self._context,
-                    language=self.hass.config.language,
+                    language=None,
                     assistant=ai_task.DOMAIN,
                     device_id=None,
                     agent_id=self.entity_id,
                 ),
                 configured_apis,
-                None,
+                DEFAULT_SYSTEM_PROMPT,
                 None,
             )
 

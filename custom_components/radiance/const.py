@@ -60,6 +60,11 @@ THINKING_MODE_EFFORT: Final = "effort"
 PREWARM_MODE_OFF: Final = "off"
 PREWARM_MODE_WHEN_LOADED: Final = "when_loaded"
 PREWARM_MODE_ALWAYS: Final = "always"
+PREWARM_SUBENTRY_MODEL_KEYS: Final[dict[str, str]] = {
+    SUBENTRY_CONVERSATION: CONF_MODEL,
+    SUBENTRY_AI_TASK_DATA: CONF_CHAT_MODEL,
+    SUBENTRY_STT: CONF_MODEL,
+}
 
 # Image generation options
 CONF_IMAGE_SIZE: Final = "image_size"

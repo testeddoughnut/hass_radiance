@@ -13,13 +13,13 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    CONF_MODEL,
     CONF_PREWARM_MODE,
     DEFAULT_PREWARM_MODE,
     DOMAIN,
-    SUBENTRY_CONVERSATION,
+    PREWARM_SUBENTRY_MODEL_KEYS,
 )
 from .coordinator import RadianceCoordinator
+from .entity import build_warm_attributes, is_warm_status_current
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,10 +43,15 @@ async def async_setup_entry(
     async_add_entities([RadianceHealthBinarySensor(coordinator, entry)])
 
     for subentry in entry.subentries.values():
-        if subentry.subentry_type != SUBENTRY_CONVERSATION:
+        model_key = PREWARM_SUBENTRY_MODEL_KEYS.get(subentry.subentry_type)
+        if model_key is None:
             continue
         async_add_entities(
-            [RadianceCacheWarmedBinarySensor(coordinator, entry, subentry)],
+            [
+                RadianceCacheWarmedBinarySensor(
+                    coordinator, entry, subentry, model_key=model_key
+                )
+            ],
             config_subentry_id=subentry.subentry_id,
         )
 
@@ -94,7 +99,7 @@ class RadianceHealthBinarySensor(
 class RadianceCacheWarmedBinarySensor(
     CoordinatorEntity[RadianceCoordinator], BinarySensorEntity
 ):
-    """Diagnostic binary sensor indicating whether a conversation agent's prefix cache is warmed."""
+    """Diagnostic binary sensor indicating whether a subentry's prefix cache is warmed."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "cache_warmed"
@@ -105,12 +110,14 @@ class RadianceCacheWarmedBinarySensor(
         coordinator: RadianceCoordinator,
         entry: RadianceConfigEntry,
         subentry: ConfigSubentry,
+        *,
+        model_key: str,
     ) -> None:
         """Initialize the prefix-cache warmed binary sensor."""
         super().__init__(coordinator)
         self._entry = entry
         self._subentry = subentry
-        self._model_id = str(subentry.data[CONF_MODEL])
+        self._model_id = str(subentry.data[model_key])
         self._attr_unique_id = f"{subentry.subentry_id}_cache_warmed"
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, subentry.subentry_id)},
@@ -125,7 +132,7 @@ class RadianceCacheWarmedBinarySensor(
 
     @override
     async def async_added_to_hass(self) -> None:
-        """Subscribe to warm-cache updates from the paired conversation entity."""
+        """Subscribe to warm-cache updates from the paired entity."""
         await super().async_added_to_hass()
         self._unsub_warm = self._entry.runtime_data.add_warm_listener(
             self._subentry.subentry_id, self.async_write_ha_state
@@ -144,35 +151,14 @@ class RadianceCacheWarmedBinarySensor(
     def is_on(self) -> bool:
         """Return True if the prefix cache is warmed for the current server/model load."""
         status = self._entry.runtime_data.warm_status.get(self._subentry.subentry_id)
-        if status is None or status.warm_gen is None:
-            return False
-        if not self.coordinator.is_model_open(self._model_id):
-            return False
-        coord_data = self.coordinator.data
-        current_gen = (
-            coord_data.boot_generation,
-            coord_data.model_generations.get(self._model_id, (0, 0)),
-        )
-        return status.warm_gen == current_gen
+        return is_warm_status_current(self.coordinator, self._model_id, status)
 
     @property
     @override
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return warm-cache details."""
         status = self._entry.runtime_data.warm_status.get(self._subentry.subentry_id)
-        attrs: dict[str, Any] = {
-            "model": self._model_id,
-            "prewarm_mode": str(
-                self._subentry.data.get(CONF_PREWARM_MODE, DEFAULT_PREWARM_MODE)
-            ),
-        }
-        if status is not None:
-            if status.last_warmed_at is not None:
-                attrs["cache_last_warmed"] = status.last_warmed_at
-            if status.prompt_tokens is not None:
-                attrs["cache_prompt_tokens"] = status.prompt_tokens
-            if status.duration_ms is not None:
-                attrs["cache_warm_ms"] = status.duration_ms
-            if status.device_id is not None:
-                attrs["cache_warm_device_id"] = status.device_id
-        return attrs
+        prewarm_mode = str(
+            self._subentry.data.get(CONF_PREWARM_MODE, DEFAULT_PREWARM_MODE)
+        )
+        return build_warm_attributes(self._model_id, prewarm_mode, status)

@@ -32,7 +32,7 @@ from .const import (
     LOGGER,
     SUBENTRY_STT,
 )
-from .entity import RadianceBaseLLMEntity
+from .entity import PrewarmPayload, RadiancePrewarmEntity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable
@@ -109,8 +109,8 @@ async def async_setup_entry(
         )
 
 
-class RadianceSTTEntity(stt.SpeechToTextEntity, RadianceBaseLLMEntity):
-    """Radiance Speech-to-Text entity with realtime WebSocket streaming."""
+class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
+    """Radiance Speech-to-Text entity with realtime streaming and pre-warming."""
 
     _attr_has_entity_name = False
 
@@ -277,6 +277,26 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadianceBaseLLMEntity):
         if prompt:
             return f"{prompt}\n{kw_text}"
         return kw_text
+
+    @override
+    async def _async_build_prewarm_payload(
+        self,
+        *,
+        device_id: str | None = None,
+    ) -> PrewarmPayload | None:
+        """Build the ASR context system prompt for prefix-cache pre-warming."""
+        card = self.entry.runtime_data.coordinator.get_model_card(self.model_id)
+        if (
+            card is not None
+            and card.capabilities.is_known
+            and not card.capabilities.chat
+        ):
+            LOGGER.debug(
+                "Skipping prefix-cache pre-warm for STT model %s (no chat/context template)",
+                self.model_id,
+            )
+            return None
+        return PrewarmPayload(system_prompt=self._resolve_batch_prompt() or "")
 
     def _can_use_realtime(self, metadata: stt.SpeechMetadata) -> bool:
         return (

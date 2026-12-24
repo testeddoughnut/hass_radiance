@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components import ai_task
 from homeassistant.config_entries import ConfigSubentryData
+from homeassistant.const import ATTR_ENTITY_ID, CONF_LLM_HASS_API
+from homeassistant.helpers import llm
 import probatio
 
 from custom_components.radiance.const import (
@@ -15,6 +17,10 @@ from custom_components.radiance.const import (
     CONF_IMAGE_SIZE,
     CONF_IMAGE_STEPS,
     CONF_MODEL,
+    CONF_PREWARM_MODE,
+    DOMAIN,
+    PREWARM_MODE_WHEN_LOADED,
+    SERVICE_WARM_CACHE,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
 )
@@ -193,3 +199,82 @@ async def test_ai_task_decision_evaluation_systemone(
     assert req["model"] == "clef-2"
     assert len(req["images"]) == 1
     assert req["images"][0].startswith("data:image/png;base64,")
+
+
+async def test_ai_task_prefix_cache_prewarm_and_service(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """AI Task chat models support prefix-cache pre-warming and warm_cache service."""
+    api = llm.StaticAPI(
+        hass=hass,
+        id="task_test_api",
+        name="Task Test API",
+        api_prompt="Available home sensors summary.",
+        tools=[],
+    )
+    unreg = llm.async_register_api(hass, api)
+    try:
+        subentries = [
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_AI_TASK_DATA,
+                title="Home AI Task",
+                unique_id=None,
+                data={
+                    CONF_CHAT_MODEL: "qwen4-35b",
+                    CONF_LLM_HASS_API: ["task_test_api"],
+                    CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+                },
+            ),
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_AI_TASK_EVALUATE,
+                title="Clef Decision",
+                unique_id=None,
+                data={CONF_MODEL: "clef-2"},
+            ),
+        ]
+        entry = await setup_radiance_entry(
+            hass, mock_radiance, subentries_data=subentries
+        )
+
+        # AI Task warmed its chat model with DEFAULT_SYSTEM_PROMPT + configured API prompt
+        assert len(mock_radiance.chat_requests) == 1
+        warm_body = mock_radiance.chat_requests[0][0]
+        assert warm_body["model"] == "qwen4-35b"
+        assert warm_body["priority"] == -1
+        assert warm_body["max_tokens"] == 1
+        assert "Available home sensors summary." in warm_body["messages"][0]["content"]
+
+        task_state = hass.states.get("ai_task.home_ai_task")
+        assert task_state is not None
+        assert task_state.attributes["cache_warmed"] is True
+        assert task_state.attributes["cache_prompt_tokens"] == 120
+
+        task_bs = hass.states.get("binary_sensor.home_ai_task_prefix_cache_warmed")
+        assert task_bs is not None
+        assert task_bs.state == "on"
+
+        # Decision evaluation entities are not pre-warmable
+        assert "ai_task.clef_decision" not in entry.runtime_data.warmable_entities
+        assert (
+            hass.states.get("binary_sensor.clef_decision_prefix_cache_warmed") is None
+        )
+
+        # Server restart invalidates cache_warmed until re-warmed via service
+        mock_radiance.fleet["uptime_s"] = 3.0
+        await entry.runtime_data.coordinator.async_refresh()
+        restarted_bs = hass.states.get("binary_sensor.home_ai_task_prefix_cache_warmed")
+        assert restarted_bs is not None
+        assert restarted_bs.state == "off"
+
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_WARM_CACHE,
+            {ATTR_ENTITY_ID: ["ai_task.home_ai_task"]},
+            blocking=True,
+        )
+        assert len(mock_radiance.chat_requests) == 2
+        rewarmed_bs = hass.states.get("binary_sensor.home_ai_task_prefix_cache_warmed")
+        assert rewarmed_bs is not None
+        assert rewarmed_bs.state == "on"
+    finally:
+        unreg()

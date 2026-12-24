@@ -243,7 +243,7 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     assert all(req[0]["max_tokens"] == 1 for req in mock_radiance.chat_requests)
 
     # Calling async_warm_cache(force=False) again without restart is deduplicated
-    primary = entry.runtime_data.conversation_entities["conversation.primary_voice"]
+    primary = entry.runtime_data.warmable_entities["conversation.primary_voice"]
     assert await primary.async_warm_cache(force=False) is False
 
     # Entity attributes show warmed state, prompt token count, and timestamp

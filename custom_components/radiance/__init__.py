@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant, ServiceCall
     from homeassistant.helpers.typing import ConfigType
 
-    from .conversation import RadianceConversationEntity
+    from .entity import RadiancePrewarmEntity
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -65,7 +65,7 @@ WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(
 
 @dataclass(slots=True)
 class WarmCacheStatus:
-    """Tracked prefix-cache warm metadata for one conversation subentry."""
+    """Tracked prefix-cache warm metadata for one pre-warmable subentry."""
 
     warm_gen: tuple[int, tuple[int, int]] | None = None
     last_warmed_at: str | None = None
@@ -82,16 +82,14 @@ class RadianceRuntimeData:
     coordinator: RadianceCoordinator
     version: ServerVersion
     hub_device_id: str
-    conversation_entities: dict[str, RadianceConversationEntity] = field(
-        default_factory=dict
-    )
+    warmable_entities: dict[str, RadiancePrewarmEntity] = field(default_factory=dict)
     warm_status: dict[str, WarmCacheStatus] = field(default_factory=dict)
     _warm_listeners: dict[str, set[Callable[[], None]]] = field(default_factory=dict)
 
     def add_warm_listener(
         self, subentry_id: str, listener: Callable[[], None]
     ) -> Callable[[], None]:
-        """Subscribe to warm-status updates for a conversation subentry."""
+        """Subscribe to warm-status updates for a pre-warmable subentry."""
         listeners = self._warm_listeners.setdefault(subentry_id, set())
         listeners.add(listener)
 
@@ -101,7 +99,7 @@ class RadianceRuntimeData:
         return _unsub
 
     def notify_warm_update(self, subentry_id: str) -> None:
-        """Notify listeners that warm status for a conversation subentry changed."""
+        """Notify listeners that warm status for a pre-warmable subentry changed."""
         for listener in list(self._warm_listeners.get(subentry_id, ())):
             listener()
 
@@ -118,20 +116,20 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if entity_ids := call.data.get(ATTR_ENTITY_ID):
                 target_ids = set(entity_ids)
 
-            matched: list[RadianceConversationEntity] = []
+            matched: list[RadiancePrewarmEntity] = []
             for entry in hass.config_entries.async_entries(DOMAIN):
                 if not hasattr(entry, "runtime_data") or entry.runtime_data is None:
                     continue
                 for (
                     entity_id,
                     entity,
-                ) in entry.runtime_data.conversation_entities.items():
+                ) in entry.runtime_data.warmable_entities.items():
                     if target_ids is None or entity_id in target_ids:
                         matched.append(entity)
 
             if target_ids is not None and not matched:
                 raise HomeAssistantError(
-                    f"No loaded Radiance conversation entities matched {sorted(target_ids)}"
+                    f"No loaded Radiance pre-warmable entities matched {sorted(target_ids)}"
                 )
 
             device_id: str | None = call.data.get(ATTR_DEVICE_ID)

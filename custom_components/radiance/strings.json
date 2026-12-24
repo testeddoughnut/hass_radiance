@@ -95,7 +95,8 @@
             "max_tokens": "Max output tokens (0 = server default)",
             "temperature": "Temperature",
             "thinking_mode": "Thinking / reasoning mode",
-            "reasoning_effort": "Reasoning effort"
+            "reasoning_effort": "Reasoning effort",
+            "prewarm_mode": "Prefix-cache pre-warming"
           }
         }
       },
@@ -172,7 +173,8 @@
             "preseed_exposed_entities": "Preseed exposed device & entity names",
             "preseed_areas_floors": "Preseed area & floor names",
             "preseed_persons": "Preseed person names",
-            "delay": "Streaming settle delay"
+            "delay": "Streaming settle delay",
+            "prewarm_mode": "Prefix-cache pre-warming"
           }
         }
       },
@@ -219,7 +221,7 @@
   "services": {
     "warm_cache": {
       "name": "Warm prefix cache",
-      "description": "Pre-warm Radiance's KV prefix cache for one or more Radiance conversation entities."
+      "description": "Pre-warm Radiance's KV prefix cache for one or more Radiance conversation, AI task, or STT entities."
     }
   }
 }

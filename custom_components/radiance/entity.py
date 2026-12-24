@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
+from dataclasses import dataclass
 from functools import partial
+import hashlib
 import json
-from typing import TYPE_CHECKING, Any
+import time
+from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import conversation
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr, llm
+from homeassistant.helpers import chat_session, device_registry as dr, llm
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.json import json_dumps
+from homeassistant.util import dt as dt_util
 import probatio
 
+from . import WarmCacheStatus
 from .client import ChatStreamChunk, RadianceError, RadianceModelLoadError
 from .const import (
     CONF_CHAT_MODEL,
@@ -21,6 +29,7 @@ from .const import (
     CONF_MAX_TOKENS,
     CONF_MODEL,
     CONF_PARALLEL_TOOL_CALLS,
+    CONF_PREWARM_MODE,
     CONF_REASONING_EFFORT,
     CONF_REASONING_MAX_TOKENS,
     CONF_SEND_SESSION_ID,
@@ -29,10 +38,13 @@ from .const import (
     CONF_TOP_P,
     DEFAULT_MAX_HISTORY,
     DEFAULT_PARALLEL_TOOL_CALLS,
+    DEFAULT_PREWARM_MODE,
     DEFAULT_SEND_SESSION_ID,
     DOMAIN,
     LOGGER,
     MAX_TOOL_ITERATIONS,
+    PREWARM_MODE_OFF,
+    PREWARM_MODE_WHEN_LOADED,
     THINKING_MODE_DEFAULT,
     THINKING_MODE_EFFORT,
     THINKING_MODE_OFF,
@@ -42,8 +54,115 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
 
     from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import HomeAssistant
 
     from . import RadianceConfigEntry
+    from .coordinator import RadianceCoordinator
+
+PREWARM_DEBOUNCE_SECONDS = 2.0
+
+
+@dataclass(slots=True)
+class PrewarmPayload:
+    """Rendered prompt inputs for a Radiance prefix-cache pre-warm request."""
+
+    system_prompt: str
+    tools: list[dict[str, Any]] | None = None
+    extra_params: dict[str, Any] | None = None
+    device_id: str | None = None
+
+
+def is_warm_status_current(
+    coordinator: RadianceCoordinator,
+    model_id: str,
+    status: WarmCacheStatus | None,
+) -> bool:
+    """Return True if tracked warm status matches the current server and model load."""
+    if status is None or status.warm_gen is None:
+        return False
+    if not coordinator.is_model_open(model_id):
+        return False
+    coord_data = coordinator.data
+    current_gen = (
+        coord_data.boot_generation,
+        coord_data.model_generations.get(model_id, (0, 0)),
+    )
+    return status.warm_gen == current_gen
+
+
+def build_warm_attributes(
+    model_id: str,
+    prewarm_mode: str,
+    status: WarmCacheStatus | None,
+    *,
+    is_warmed: bool | None = None,
+) -> dict[str, Any]:
+    """Build shared state attributes describing prefix-cache warm status."""
+    attrs: dict[str, Any] = {
+        "model": model_id,
+        "prewarm_mode": prewarm_mode,
+    }
+    if is_warmed is not None:
+        attrs["cache_warmed"] = is_warmed
+    if status is not None:
+        if status.last_warmed_at is not None:
+            attrs["cache_last_warmed"] = status.last_warmed_at
+        if status.prompt_tokens is not None:
+            attrs["cache_prompt_tokens"] = status.prompt_tokens
+        if status.duration_ms is not None:
+            attrs["cache_warm_ms"] = status.duration_ms
+        if status.device_id is not None:
+            attrs["cache_warm_device_id"] = status.device_id
+    return attrs
+
+
+async def async_render_chat_log_prewarm(
+    hass: HomeAssistant,
+    llm_context: llm.LLMContext,
+    *,
+    llm_hass_api: Any,
+    prompt: str | None,
+    extra_system_prompt: str | None,
+    options: Mapping[str, Any],
+) -> PrewarmPayload:
+    """Render a ChatLog's system prompt and tools for prefix-cache pre-warming."""
+    with (
+        chat_session.async_get_chat_session(hass) as session,
+        conversation.async_get_chat_log(hass, session) as chat_log,
+    ):
+        try:
+            await chat_log.async_provide_llm_data(
+                llm_context,
+                llm_hass_api,
+                prompt,
+                extra_system_prompt,
+            )
+        except conversation.ConverseError as err:
+            raise HomeAssistantError(
+                f"Failed to render prompt for cache warming: {err}"
+            ) from err
+
+        system_prompt = (
+            chat_log.content[0].content
+            if chat_log.content
+            and isinstance(chat_log.content[0], conversation.SystemContent)
+            else ""
+        )
+        tools = (
+            [
+                format_tool(tool, chat_log.llm_api.custom_serializer)
+                for tool in chat_log.llm_api.tools
+            ]
+            if chat_log.llm_api and chat_log.llm_api.tools
+            else None
+        )
+
+    return PrewarmPayload(
+        system_prompt=system_prompt,
+        tools=tools,
+        extra_params=build_thinking_params(options),
+        device_id=llm_context.device_id,
+    )
 
 
 def format_tool(
@@ -432,3 +551,199 @@ class RadianceBaseLLMEntity(Entity):
 
             if not chat_log.unresponded_tool_results:
                 break
+
+
+class RadiancePrewarmEntity(RadianceBaseLLMEntity):
+    """Base entity adding opt-in Radiance prefix-cache pre-warming and tracking."""
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+        *,
+        model_key: str = CONF_MODEL,
+    ) -> None:
+        """Initialize shared pre-warm state."""
+        super().__init__(entry, subentry, model_key=model_key)
+        self._last_warm_key: str | None = None
+        self._prewarm_task: asyncio.Task[None] | None = None
+        self._unsub_coordinator: Callable[[], None] | None = None
+
+    @property
+    def _warm_status(self) -> WarmCacheStatus:
+        """Return the shared warm-cache status object for this subentry."""
+        return self.entry.runtime_data.warm_status.setdefault(
+            self.subentry.subentry_id, WarmCacheStatus()
+        )
+
+    @property
+    def _prewarm_mode(self) -> str:
+        """Return the configured prefix-cache pre-warming policy."""
+        return str(self.subentry.data.get(CONF_PREWARM_MODE, DEFAULT_PREWARM_MODE))
+
+    @property
+    def is_cache_warmed(self) -> bool:
+        """Return True if the prefix cache is warmed for the current server/model load."""
+        return is_warm_status_current(
+            self.entry.runtime_data.coordinator,
+            self.model_id,
+            self._warm_status,
+        )
+
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose prefix-cache pre-warming status on the entity."""
+        return build_warm_attributes(
+            self.model_id,
+            self._prewarm_mode,
+            self._warm_status,
+            is_warmed=self.is_cache_warmed,
+        )
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Register entity for cache warming and subscribe to coordinator updates."""
+        await super().async_added_to_hass()
+        self.entry.runtime_data.warmable_entities[self.entity_id] = self
+
+        coordinator = self.entry.runtime_data.coordinator
+        self._unsub_coordinator = coordinator.async_add_listener(
+            self._handle_coordinator_update
+        )
+        if self._prewarm_mode != PREWARM_MODE_OFF:
+            self._schedule_prewarm(delay=0.0)
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up coordinator subscription, pending pre-warm task, and registry."""
+        if self._unsub_coordinator is not None:
+            self._unsub_coordinator()
+            self._unsub_coordinator = None
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._prewarm_task
+        self.entry.runtime_data.warmable_entities.pop(self.entity_id, None)
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Update cache_warmed state and schedule a pre-warm check on restart/load."""
+        self.async_write_ha_state()
+        if self._prewarm_mode == PREWARM_MODE_OFF:
+            return
+        self._schedule_prewarm(delay=PREWARM_DEBOUNCE_SECONDS)
+
+    @callback
+    def _schedule_prewarm(self, *, delay: float) -> None:
+        """Schedule a debounced background pre-warm task."""
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+
+        async def _runner() -> None:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                await self.async_warm_cache(force=False)
+            except HomeAssistantError as err:
+                LOGGER.debug(
+                    "Background pre-warm skipped/failed for %s: %s", self.entity_id, err
+                )
+            except Exception:
+                LOGGER.exception("Unexpected error pre-warming %s", self.entity_id)
+
+        self._prewarm_task = self.entry.async_create_background_task(
+            self.hass,
+            _runner(),
+            f"{DOMAIN}_prewarm_{self.subentry.subentry_id}",
+        )
+
+    async def _async_build_prewarm_payload(
+        self,
+        *,
+        device_id: str | None = None,
+    ) -> PrewarmPayload | None:
+        """Build the system prompt, tools, and extra params to pre-warm.
+
+        Subclasses override this to return their platform-specific prompt inputs,
+        or None if the configured model does not support prefix-cache warming.
+        """
+        raise NotImplementedError
+
+    async def async_warm_cache(
+        self,
+        *,
+        force: bool = False,
+        device_id: str | None = None,
+    ) -> bool:
+        """Pre-warm Radiance's KV prefix cache for this entity.
+
+        Returns True if a warm request was sent, False if skipped (e.g. cold
+        model under `when_loaded` policy, unsupported model, or already warmed
+        for the current prompt and server/model generation).
+        """
+        coordinator = self.entry.runtime_data.coordinator
+        model = self.model_id
+        mode = self._prewarm_mode
+
+        if (
+            not force
+            and mode == PREWARM_MODE_WHEN_LOADED
+            and not coordinator.is_model_open(model)
+        ):
+            return False
+
+        payload = await self._async_build_prewarm_payload(device_id=device_id)
+        if payload is None:
+            return False
+
+        coord_data = coordinator.data
+        boot_gen = coord_data.boot_generation
+        model_gen = coord_data.model_generations.get(model, (0, 0))
+        digest = hashlib.sha256(
+            json_dumps(
+                {
+                    "boot": boot_gen,
+                    "model_gen": model_gen,
+                    "model": model,
+                    "system": payload.system_prompt,
+                    "tools": payload.tools,
+                    "extra": payload.extra_params,
+                }
+            ).encode()
+        ).hexdigest()
+
+        if not force and digest == self._last_warm_key:
+            return False
+
+        started = time.perf_counter()
+        try:
+            resp = await self.entry.runtime_data.client.warm_cache(
+                model,
+                payload.system_prompt,
+                tools=payload.tools,
+                extra_params=payload.extra_params,
+            )
+        except RadianceError as err:
+            raise HomeAssistantError(
+                f"Failed to pre-warm Radiance prefix cache for '{model}': {err.message}"
+            ) from err
+
+        self._last_warm_key = digest
+        status = self._warm_status
+        status.warm_gen = (boot_gen, model_gen)
+        status.last_warmed_at = dt_util.utcnow().isoformat()
+        status.prompt_tokens = resp.usage.prompt_tokens if resp.usage else None
+        status.duration_ms = round((time.perf_counter() - started) * 1000)
+        status.device_id = payload.device_id
+        self.async_write_ha_state()
+        self.entry.runtime_data.notify_warm_update(self.subentry.subentry_id)
+        LOGGER.debug(
+            "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
+            self.entity_id,
+            model,
+            status.prompt_tokens,
+            resp.usage.cached_tokens if resp.usage else None,
+        )
+        return True
