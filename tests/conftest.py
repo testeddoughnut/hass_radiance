@@ -22,6 +22,7 @@ from homeassistant.helpers import (
     label_registry as lr,
     translation,
 )
+from homeassistant.setup import async_setup_component
 from homeassistant.util.unit_system import METRIC_SYSTEM
 import pytest
 
@@ -112,10 +113,12 @@ async def hass(tmp_path: Path) -> AsyncGenerator[HomeAssistant]:
     dr.async_setup(hass_obj)
     await ar.async_load(hass_obj)
     await dr.async_load(hass_obj)
+    await store.async_load()
     await er.async_load(hass_obj)
     await fr.async_load(hass_obj)
     await ir.async_load(hass_obj)
     await lr.async_load(hass_obj)
+    assert await async_setup_component(hass_obj, "homeassistant", {})
 
     class _TestResolver(aiohttp.ThreadedResolver):
         async def real_close(self) -> None:

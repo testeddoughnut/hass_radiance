@@ -1,0 +1,377 @@
+"""AI Task platform for Radiance (data, image gen/edit, and decision evaluation)."""
+
+from __future__ import annotations
+
+import base64
+import io
+from json import JSONDecodeError
+from typing import TYPE_CHECKING, Any, override
+
+from homeassistant.components import ai_task, conversation
+from homeassistant.const import CONF_LLM_HASS_API
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import llm
+from homeassistant.util.json import json_loads
+from PIL import Image
+
+from .client import RadianceError
+from .const import (
+    CONF_CHAT_MODEL,
+    CONF_IMAGE_GUIDANCE,
+    CONF_IMAGE_MODEL,
+    CONF_IMAGE_SIZE,
+    CONF_IMAGE_STEPS,
+    CONF_MODEL,
+    DEFAULT_IMAGE_SIZE,
+    LOGGER,
+    SUBENTRY_AI_TASK_DATA,
+    SUBENTRY_AI_TASK_EVALUATE,
+)
+from .entity import RadianceBaseLLMEntity
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+    from . import RadianceConfigEntry
+
+PARALLEL_UPDATES = 0
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: RadianceConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up Radiance AI Task and Evaluation entities."""
+    for subentry in config_entry.subentries.values():
+        if subentry.subentry_type == SUBENTRY_AI_TASK_DATA:
+            entity: ai_task.AITaskEntity = RadianceAITaskEntity(config_entry, subentry)
+        elif subentry.subentry_type == SUBENTRY_AI_TASK_EVALUATE:
+            entity = RadianceEvaluationEntity(config_entry, subentry)
+        else:
+            continue
+        async_add_entities([entity], config_subentry_id=subentry.subentry_id)
+
+
+def _decode_image_info(b64_string: str) -> tuple[bytes, int | None, int | None, str]:
+    """Decode base64 image and inspect dimensions/MIME in executor."""
+    if b64_string.startswith("data:image/") and "," in b64_string:
+        b64_string = b64_string.split(",", 1)[1]
+    img_bytes = base64.b64decode(b64_string)
+    with Image.open(io.BytesIO(img_bytes)) as img:
+        width, height = img.size
+        mime_type = img.get_format_mimetype() or "image/png"
+    return img_bytes, width, height, mime_type
+
+
+def _read_image_files(
+    attachments: list[conversation.Attachment],
+) -> list[tuple[str, bytes, str]]:
+    """Read image attachments for multipart /v1/images/edits in executor."""
+    files: list[tuple[str, bytes, str]] = []
+    for attachment in attachments:
+        mime = attachment.mime_type.partition(";")[0].strip().lower()
+        if not mime.startswith("image/"):
+            raise HomeAssistantError(
+                f"Unsupported attachment type for image editing: {attachment.mime_type}"
+            )
+        try:
+            raw = attachment.path.read_bytes()
+        except OSError as err:
+            raise HomeAssistantError(
+                f"Failed to read image attachment {attachment.path.name}: {err}"
+            ) from err
+        files.append((attachment.path.name, raw, mime))
+    return files
+
+
+def _read_decision_images(
+    attachments: list[conversation.Attachment],
+) -> list[str]:
+    """Read image attachments as base64 data URLs for /v1/systemone in executor."""
+    data_urls: list[str] = []
+    for attachment in attachments:
+        mime = attachment.mime_type.partition(";")[0].strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if not mime.startswith("image/"):
+            raise HomeAssistantError(
+                f"Unsupported attachment type for decision models: {attachment.mime_type}"
+            )
+        try:
+            raw = attachment.path.read_bytes()
+        except OSError as err:
+            raise HomeAssistantError(
+                f"Failed to read evaluation attachment {attachment.path.name}: {err}"
+            ) from err
+        encoded = base64.b64encode(raw).decode("ascii")
+        data_urls.append(f"data:{mime};base64,{encoded}")
+    return data_urls
+
+
+def _parse_systemone_answer(
+    question: ai_task.EvaluationQuestion,
+    answer: dict[str, Any],
+) -> ai_task.EvaluationAnswer:
+    """Convert one Radiance /v1/systemone answer into an HA EvaluationAnswer."""
+    if question["type"] == "noul":
+        if answer.get("type", "noul") != "noul":
+            raise ValueError(f"Expected noul answer, got {answer.get('type')}")
+        return ai_task.NoulAnswer(noul=float(answer["noul"]))
+
+    if question["type"] == "choice":
+        if answer.get("type", "choice") != "choice":
+            raise ValueError(f"Expected choice answer, got {answer.get('type')}")
+        raw_probs = answer["probabilities"]
+        probabilities = {
+            option: float(raw_probs[option]) for option in question["criteria"]
+        }
+        choice = str(answer["choice"])
+        if choice not in probabilities:
+            raise ValueError(f"Unknown choice {choice!r}")
+        return ai_task.ChoiceAnswer(choice=choice, probabilities=probabilities)
+
+    # Score question
+    if answer.get("type", "score") != "score":
+        raise ValueError(f"Expected score answer, got {answer.get('type')}")
+    levels = range(len(question["criteria"]))
+    raw_probs = answer["probabilities"]
+    if isinstance(raw_probs, dict):
+        prob_list = [float(raw_probs[str(level)]) for level in levels]
+    elif isinstance(raw_probs, list) and len(raw_probs) == len(levels):
+        prob_list = [float(p) for p in raw_probs]
+    else:
+        raise ValueError("Score probabilities do not match criteria levels")
+    return ai_task.ScoreAnswer(
+        score=float(answer["score"]),
+        probabilities=prob_list,
+    )
+
+
+class RadianceAITaskEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
+    """Radiance AI Task entity supporting data and image generation."""
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+    ) -> None:
+        """Initialize the AI Task entity."""
+        super().__init__(entry, subentry, model_key=CONF_CHAT_MODEL)
+        features = (
+            ai_task.AITaskEntityFeature.GENERATE_DATA
+            | ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
+        )
+        image_model = self._image_model_id
+        if image_model:
+            features |= ai_task.AITaskEntityFeature.GENERATE_IMAGE
+        self._attr_supported_features = features
+
+    @property
+    def _image_model_id(self) -> str | None:
+        configured = self.subentry.data.get(CONF_IMAGE_MODEL)
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        card = self.entry.runtime_data.coordinator.get_model_card(self.model_id)
+        if card is not None and card.capabilities.image_generation:
+            return self.model_id
+        return None
+
+    @override
+    async def _async_generate_data(
+        self,
+        task: ai_task.GenDataTask,
+        chat_log: conversation.ChatLog,
+    ) -> ai_task.GenDataTaskResult:
+        """Handle an AI Task data generation request."""
+        if not chat_log.llm_api and (
+            configured_apis := self.subentry.data.get(CONF_LLM_HASS_API)
+        ):
+            # Allow subentry-level tools when the caller didn't explicitly supply one
+            await chat_log.async_provide_llm_data(
+                llm.LLMContext(
+                    platform=self.platform.domain,
+                    context=self._context,
+                    language=self.hass.config.language,
+                    assistant=ai_task.DOMAIN,
+                    device_id=None,
+                    agent_id=self.entity_id,
+                ),
+                configured_apis,
+                None,
+                None,
+            )
+
+        await self._async_handle_chat_log(
+            chat_log,
+            structure_name=task.name,
+            structure=task.structure,
+        )
+
+        if not isinstance(chat_log.content[-1], conversation.AssistantContent):
+            raise HomeAssistantError(
+                "Last content in chat log is not an AssistantContent"
+            )
+
+        text = chat_log.content[-1].content or ""
+        if not task.structure:
+            return ai_task.GenDataTaskResult(
+                conversation_id=chat_log.conversation_id,
+                data=text,
+            )
+
+        try:
+            data = json_loads(text)
+        except JSONDecodeError as err:
+            LOGGER.error(
+                "Failed to parse structured JSON from Radiance: %s. Text: %s",
+                err,
+                text,
+            )
+            raise HomeAssistantError(
+                "Error parsing structured JSON response from Radiance"
+            ) from err
+
+        return ai_task.GenDataTaskResult(
+            conversation_id=chat_log.conversation_id,
+            data=data,
+        )
+
+    @override
+    async def _async_generate_image(
+        self,
+        task: ai_task.GenImageTask,
+        chat_log: conversation.ChatLog,
+    ) -> ai_task.GenImageTaskResult:
+        """Handle an AI Task image generation or attachment-based edit."""
+        image_model = self._image_model_id
+        if not image_model:
+            raise HomeAssistantError(
+                "No image generation model is configured on this Radiance AI Task entity"
+            )
+
+        client = self.entry.runtime_data.client
+        card = self.entry.runtime_data.coordinator.get_model_card(image_model)
+        caps = card.capabilities if card else None
+
+        size = str(self.subentry.data.get(CONF_IMAGE_SIZE, DEFAULT_IMAGE_SIZE))
+        raw_steps = self.subentry.data.get(CONF_IMAGE_STEPS)
+        steps = int(raw_steps) if raw_steps else None
+        raw_guidance = self.subentry.data.get(CONF_IMAGE_GUIDANCE)
+        guidance = float(raw_guidance) if raw_guidance is not None else None
+
+        try:
+            if task.attachments:
+                files = await self.hass.async_add_executor_job(
+                    _read_image_files, task.attachments
+                )
+                images = await client.edit_image(
+                    image_model,
+                    task.instructions,
+                    files,
+                    size=size,
+                    steps=steps,
+                    guidance_scale=guidance,
+                    caps=caps,
+                )
+            else:
+                images = await client.generate_image(
+                    image_model,
+                    task.instructions,
+                    size=size,
+                    steps=steps,
+                    guidance_scale=guidance,
+                    caps=caps,
+                )
+        except RadianceError as err:
+            raise HomeAssistantError(
+                f"Radiance image generation failed: {err.message}"
+            ) from err
+
+        first = images[0]
+        try:
+            (
+                img_bytes,
+                width,
+                height,
+                mime_type,
+            ) = await self.hass.async_add_executor_job(
+                _decode_image_info, first.b64_json
+            )
+        except Exception as err:
+            raise HomeAssistantError(
+                f"Failed to decode generated image from Radiance: {err}"
+            ) from err
+
+        return ai_task.GenImageTaskResult(
+            image_data=img_bytes,
+            conversation_id=chat_log.conversation_id,
+            mime_type=mime_type,
+            width=width,
+            height=height,
+            model=image_model,
+            revised_prompt=first.revised_prompt,
+        )
+
+
+class RadianceEvaluationEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
+    """Radiance decision-model evaluation entity backed by POST /v1/systemone."""
+
+    _attr_supported_features = (
+        ai_task.AITaskEntityFeature.EVALUATE
+        | ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
+    )
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+    ) -> None:
+        """Initialize the decision evaluation entity."""
+        super().__init__(entry, subentry, model_key=CONF_MODEL)
+
+    @override
+    async def _async_evaluate(
+        self, task: ai_task.EvaluationTask
+    ) -> ai_task.EvaluationTaskResult:
+        """Evaluate typed questions via Radiance's /v1/systemone endpoint."""
+        images: list[str] | None = None
+        if task.attachments:
+            images = await self.hass.async_add_executor_job(
+                _read_decision_images, task.attachments
+            )
+
+        try:
+            response = await self.entry.runtime_data.client.evaluate_decision(
+                self.model_id,
+                task.state,
+                dict(task.questions),
+                images=images,
+            )
+        except RadianceError as err:
+            raise HomeAssistantError(
+                f"Radiance decision evaluation failed: {err.message}"
+            ) from err
+
+        raw_answers = response.get("answers")
+        if not isinstance(raw_answers, dict):
+            raise HomeAssistantError(
+                "Radiance decision response did not contain an 'answers' object"
+            )
+
+        parsed: dict[str, ai_task.EvaluationAnswer] = {}
+        for q_id, question in task.questions.items():
+            if q_id not in raw_answers or not isinstance(raw_answers[q_id], dict):
+                raise HomeAssistantError(
+                    f"Radiance decision model did not answer question '{q_id}'"
+                )
+            try:
+                parsed[q_id] = _parse_systemone_answer(question, raw_answers[q_id])
+            except (KeyError, TypeError, ValueError) as err:
+                raise HomeAssistantError(
+                    f"Radiance returned an invalid answer for '{q_id}': {err}"
+                ) from err
+
+        return ai_task.EvaluationTaskResult(answers=parsed)

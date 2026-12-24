@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import ATTR_ENTITY_ID, Platform
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
     ConfigEntryNotReady,
+    HomeAssistantError,
 )
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+import probatio
 
 from .client import (
     RadianceAuthError,
@@ -30,17 +32,29 @@ from .const import (
     DEFAULT_ENABLE_FLEET_MONITORING,
     DEFAULT_VERIFY_SSL,
     DOMAIN,
+    SERVICE_WARM_CACHE,
 )
 from .coordinator import RadianceCoordinator
 
 if TYPE_CHECKING:
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import HomeAssistant, ServiceCall
+    from homeassistant.helpers.typing import ConfigType
+
+    from .conversation import RadianceConversationEntity
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 PLATFORMS: tuple[Platform, ...] = (
+    Platform.AI_TASK,
     Platform.BINARY_SENSOR,
+    Platform.CONVERSATION,
     Platform.SENSOR,
+)
+
+WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(
+    {
+        probatio.Optional(ATTR_ENTITY_ID): cv.entity_ids,
+    }
 )
 
 
@@ -52,9 +66,50 @@ class RadianceRuntimeData:
     coordinator: RadianceCoordinator
     version: ServerVersion
     hub_device_id: str
+    conversation_entities: dict[str, RadianceConversationEntity] = field(
+        default_factory=dict
+    )
 
 
 type RadianceConfigEntry = ConfigEntry[RadianceRuntimeData]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up the Radiance domain services."""
+    if not hass.services.has_service(DOMAIN, SERVICE_WARM_CACHE):
+
+        async def _async_handle_warm_cache(call: ServiceCall) -> None:
+            target_ids: set[str] | None = None
+            if entity_ids := call.data.get(ATTR_ENTITY_ID):
+                target_ids = set(entity_ids)
+
+            matched: list[RadianceConversationEntity] = []
+            for entry in hass.config_entries.async_entries(DOMAIN):
+                if not hasattr(entry, "runtime_data") or entry.runtime_data is None:
+                    continue
+                for (
+                    entity_id,
+                    entity,
+                ) in entry.runtime_data.conversation_entities.items():
+                    if target_ids is None or entity_id in target_ids:
+                        matched.append(entity)
+
+            if target_ids is not None and not matched:
+                raise HomeAssistantError(
+                    f"No loaded Radiance conversation entities matched {sorted(target_ids)}"
+                )
+
+            for entity in matched:
+                await entity.async_warm_cache(force=True)
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_WARM_CACHE,
+            _async_handle_warm_cache,
+            schema=WARM_CACHE_SERVICE_SCHEMA,
+        )
+
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RadianceConfigEntry) -> bool:

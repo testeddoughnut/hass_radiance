@@ -1,0 +1,265 @@
+"""Conversation platform for Radiance with streaming and prefix-cache pre-warming."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+from typing import TYPE_CHECKING, Any, Literal, override
+
+from homeassistant.components import conversation
+from homeassistant.const import CONF_LLM_HASS_API, CONF_PROMPT, MATCH_ALL
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import chat_session, llm
+from homeassistant.helpers.json import json_dumps
+
+from .client import RadianceError
+from .const import (
+    CONF_PREWARM_MODE,
+    DEFAULT_PREWARM_MODE,
+    DOMAIN,
+    LOGGER,
+    PREWARM_MODE_OFF,
+    PREWARM_MODE_WHEN_LOADED,
+    SUBENTRY_CONVERSATION,
+)
+from .entity import RadianceBaseLLMEntity, build_thinking_params, format_tool
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+    from . import RadianceConfigEntry
+
+PARALLEL_UPDATES = 0
+PREWARM_DEBOUNCE_SECONDS = 2.0
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: RadianceConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up Radiance conversation entities."""
+    for subentry in config_entry.subentries.values():
+        if subentry.subentry_type != SUBENTRY_CONVERSATION:
+            continue
+        entity = RadianceConversationEntity(config_entry, subentry)
+        async_add_entities([entity], config_subentry_id=subentry.subentry_id)
+
+
+class RadianceConversationEntity(
+    conversation.ConversationEntity,
+    conversation.AbstractConversationAgent,
+    RadianceBaseLLMEntity,
+):
+    """Radiance streaming conversation agent with opt-in prefix-cache pre-warming."""
+
+    _attr_supports_streaming = True
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+    ) -> None:
+        """Initialize the conversation agent."""
+        super().__init__(entry, subentry)
+        if self.subentry.data.get(CONF_LLM_HASS_API):
+            self._attr_supported_features = (
+                conversation.ConversationEntityFeature.CONTROL
+            )
+        self._last_warm_key: str | None = None
+        self._prewarm_task: asyncio.Task[None] | None = None
+        self._unsub_coordinator: Any = None
+
+    @property
+    @override
+    def supported_languages(self) -> list[str] | Literal["*"]:
+        """Return all languages."""
+        return MATCH_ALL
+
+    @property
+    def _prewarm_mode(self) -> str:
+        return str(self.subentry.data.get(CONF_PREWARM_MODE, DEFAULT_PREWARM_MODE))
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Register agent, registry tracking, and optional pre-warm listener."""
+        await super().async_added_to_hass()
+        conversation.async_set_agent(self.hass, self.entry, self)
+        self.entry.runtime_data.conversation_entities[self.entity_id] = self
+
+        if self._prewarm_mode != PREWARM_MODE_OFF:
+            coordinator = self.entry.runtime_data.coordinator
+            self._unsub_coordinator = coordinator.async_add_listener(
+                self._handle_coordinator_update
+            )
+            self._schedule_prewarm(delay=0.0)
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up agent registration and pending pre-warm tasks."""
+        if self._unsub_coordinator is not None:
+            self._unsub_coordinator()
+            self._unsub_coordinator = None
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._prewarm_task
+        self.entry.runtime_data.conversation_entities.pop(self.entity_id, None)
+        conversation.async_unset_agent(self.hass, self.entry)
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Schedule a pre-warm check when coordinator sees a restart or model load."""
+        if self._prewarm_mode == PREWARM_MODE_OFF:
+            return
+        self._schedule_prewarm(delay=PREWARM_DEBOUNCE_SECONDS)
+
+    @callback
+    def _schedule_prewarm(self, *, delay: float) -> None:
+        """Schedule a debounced background pre-warm task."""
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+
+        async def _runner() -> None:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                await self.async_warm_cache(force=False)
+            except HomeAssistantError as err:
+                LOGGER.debug(
+                    "Background pre-warm skipped/failed for %s: %s", self.entity_id, err
+                )
+            except Exception:
+                LOGGER.exception("Unexpected error pre-warming %s", self.entity_id)
+
+        self._prewarm_task = self.entry.async_create_background_task(
+            self.hass,
+            _runner(),
+            f"{DOMAIN}_prewarm_{self.subentry.subentry_id}",
+        )
+
+    async def async_warm_cache(self, *, force: bool = False) -> bool:
+        """Pre-warm Radiance's KV prefix cache for this conversation entity.
+
+        Returns True if a warm request was sent, False if skipped (e.g. cold
+        model under `when_loaded` policy or already warmed for current prompt
+        and server/model generation).
+        """
+        coordinator = self.entry.runtime_data.coordinator
+        model = self.model_id
+        mode = self._prewarm_mode
+
+        if (
+            not force
+            and mode == PREWARM_MODE_WHEN_LOADED
+            and not coordinator.is_model_open(model)
+        ):
+            return False
+
+        # Render the exact system prompt & tools that a real conversation turn uses
+        options = self.subentry.data
+        with (
+            chat_session.async_get_chat_session(self.hass) as session,
+            conversation.async_get_chat_log(self.hass, session) as chat_log,
+        ):
+            try:
+                await chat_log.async_provide_llm_data(
+                    llm.LLMContext(
+                        platform=DOMAIN,
+                        context=None,
+                        language=self.hass.config.language,
+                        assistant=conversation.DOMAIN,
+                        device_id=None,
+                        agent_id=self.entity_id,
+                    ),
+                    options.get(CONF_LLM_HASS_API),
+                    options.get(CONF_PROMPT),
+                    None,
+                )
+            except conversation.ConverseError as err:
+                raise HomeAssistantError(
+                    f"Failed to render prompt for cache warming: {err}"
+                ) from err
+
+            system_prompt = (
+                chat_log.content[0].content
+                if chat_log.content
+                and isinstance(chat_log.content[0], conversation.SystemContent)
+                else ""
+            )
+            tools = (
+                [
+                    format_tool(tool, chat_log.llm_api.custom_serializer)
+                    for tool in chat_log.llm_api.tools
+                ]
+                if chat_log.llm_api and chat_log.llm_api.tools
+                else None
+            )
+
+        thinking_params = build_thinking_params(options)
+        coord_data = coordinator.data
+        boot_gen = coord_data.boot_generation
+        model_gen = coord_data.model_generations.get(model, (0, 0))
+        digest = hashlib.sha256(
+            json_dumps(
+                {
+                    "boot": boot_gen,
+                    "model_gen": model_gen,
+                    "model": model,
+                    "system": system_prompt,
+                    "tools": tools,
+                    "thinking": thinking_params,
+                }
+            ).encode()
+        ).hexdigest()
+
+        if not force and digest == self._last_warm_key:
+            return False
+
+        try:
+            resp = await self.entry.runtime_data.client.warm_cache(
+                model,
+                system_prompt,
+                tools=tools,
+                extra_params=thinking_params,
+            )
+        except RadianceError as err:
+            raise HomeAssistantError(
+                f"Failed to pre-warm Radiance prefix cache for '{model}': {err.message}"
+            ) from err
+
+        self._last_warm_key = digest
+        LOGGER.debug(
+            "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
+            self.entity_id,
+            model,
+            resp.usage.prompt_tokens if resp.usage else None,
+            resp.usage.cached_tokens if resp.usage else None,
+        )
+        return True
+
+    @override
+    async def _async_handle_message(
+        self,
+        user_input: conversation.ConversationInput,
+        chat_log: conversation.ChatLog,
+    ) -> conversation.ConversationResult:
+        """Process a user conversation turn with streaming."""
+        options = self.subentry.data
+        try:
+            await chat_log.async_provide_llm_data(
+                user_input.as_llm_context(DOMAIN),
+                options.get(CONF_LLM_HASS_API),
+                options.get(CONF_PROMPT),
+                user_input.extra_system_prompt,
+            )
+        except conversation.ConverseError as err:
+            return err.as_conversation_result()
+
+        await self._async_handle_chat_log(chat_log)
+        return conversation.async_get_result_from_chat_log(user_input, chat_log)

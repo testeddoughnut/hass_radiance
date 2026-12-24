@@ -1,0 +1,9 @@
+warm_cache:
+  name: Warm prefix cache
+  description: >-
+    Pre-warm Radiance's KV prefix cache and linear-attention checkpoints for one
+    or more Radiance conversation entities.
+  target:
+    entity:
+      integration: radiance
+      domain: conversation

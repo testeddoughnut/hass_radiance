@@ -1,0 +1,434 @@
+"""Base LLM entity shared by Radiance Conversation and AI Task entities."""
+
+from __future__ import annotations
+
+import base64
+from functools import partial
+import json
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.components import conversation
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr, llm
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.json import json_dumps
+import probatio
+
+from .client import ChatStreamChunk, RadianceError, RadianceModelLoadError
+from .const import (
+    CONF_CHAT_MODEL,
+    CONF_MAX_HISTORY,
+    CONF_MAX_TOKENS,
+    CONF_MODEL,
+    CONF_PARALLEL_TOOL_CALLS,
+    CONF_REASONING_EFFORT,
+    CONF_REASONING_MAX_TOKENS,
+    CONF_SEND_SESSION_ID,
+    CONF_TEMPERATURE,
+    CONF_THINKING_MODE,
+    CONF_TOP_P,
+    DEFAULT_MAX_HISTORY,
+    DEFAULT_PARALLEL_TOOL_CALLS,
+    DEFAULT_SEND_SESSION_ID,
+    DOMAIN,
+    LOGGER,
+    MAX_TOOL_ITERATIONS,
+    THINKING_MODE_DEFAULT,
+    THINKING_MODE_EFFORT,
+    THINKING_MODE_OFF,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    from . import RadianceConfigEntry
+
+
+def format_tool(
+    tool: llm.Tool,
+    custom_serializer: Callable[[Any], Any] | None,
+) -> dict[str, Any]:
+    """Convert a Home Assistant LLM tool to OpenAI/Radiance function schema."""
+    tool_spec: dict[str, Any] = {
+        "name": tool.name,
+        "parameters": probatio.to_openapi(
+            tool.parameters,
+            custom_serializer=custom_serializer,
+            openapi_version="3.1.0",
+        ),
+    }
+    if tool.description:
+        tool_spec["description"] = tool.description
+    return {"type": "function", "function": tool_spec}
+
+
+def _repair_tool_arg_value(value: Any) -> Any:
+    """Repair JSON-encoded nested arguments occasionally emitted by local models."""
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _parse_tool_arguments(raw_args: str) -> dict[str, Any]:
+    """Parse tool call JSON arguments safely for local LLMs."""
+    if not raw_args.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_args)
+    except json.JSONDecodeError:
+        LOGGER.warning("Failed to parse tool call JSON arguments: %s", raw_args)
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        k: _repair_tool_arg_value(v)
+        for k, v in parsed.items()
+        if v is not None and v != ""
+    }
+
+
+def encode_attachments(
+    attachments: list[conversation.Attachment],
+    *,
+    allow_documents: bool = True,
+) -> list[dict[str, Any]]:
+    """Read and base64-encode HA attachments into Radiance chat content parts.
+
+    Must be executed in an executor thread.
+    """
+    parts: list[dict[str, Any]] = []
+    for attachment in attachments:
+        mime = attachment.mime_type.partition(";")[0].strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        try:
+            raw = attachment.path.read_bytes()
+        except OSError as err:
+            raise HomeAssistantError(
+                f"Failed to read attachment {attachment.path.name}: {err}"
+            ) from err
+
+        encoded = base64.b64encode(raw).decode("ascii")
+        data_url = f"data:{mime};base64,{encoded}"
+
+        if mime.startswith("image/"):
+            parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        elif allow_documents and (
+            mime == "application/pdf" or mime.startswith("text/")
+        ):
+            parts.append(
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": attachment.path.name,
+                        "file_data": data_url,
+                    },
+                }
+            )
+        else:
+            raise HomeAssistantError(
+                f"Unsupported attachment MIME type for Radiance: {attachment.mime_type}"
+            )
+    return parts
+
+
+def build_thinking_params(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Build Radiance-native thinking / reasoning request fields from options."""
+    params: dict[str, Any] = {}
+    mode = options.get(CONF_THINKING_MODE, THINKING_MODE_DEFAULT)
+    if mode == THINKING_MODE_OFF:
+        params["enable_thinking"] = False
+        params["reasoning_effort"] = "none"
+    elif mode == THINKING_MODE_EFFORT:
+        effort = options.get(CONF_REASONING_EFFORT)
+        if isinstance(effort, str) and effort.strip():
+            params["reasoning_effort"] = effort.strip()
+
+    max_thinking = options.get(CONF_REASONING_MAX_TOKENS)
+    if (
+        isinstance(max_thinking, (int, float))
+        and not isinstance(max_thinking, bool)
+        and int(max_thinking) > 0
+        and mode != THINKING_MODE_OFF
+    ):
+        params["reasoning"] = {"max_tokens": int(max_thinking)}
+    return params
+
+
+def _trim_messages(
+    messages: list[dict[str, Any]],
+    max_history: int,
+) -> list[dict[str, Any]]:
+    """Trim non-system messages to max_history without leaving orphaned tool messages."""
+    if max_history <= 0 or len(messages) <= max_history + 1:
+        return messages
+    system_msgs = [m for m in messages[:1] if m.get("role") == "system"]
+    rest = messages[len(system_msgs) :]
+    trimmed = rest[-max_history:]
+    # Avoid starting history with an orphaned tool result whose assistant call was trimmed
+    while trimmed and trimmed[0].get("role") == "tool":
+        trimmed.pop(0)
+    return system_msgs + trimmed
+
+
+async def _transform_stream(
+    stream: AsyncIterable[ChatStreamChunk],
+) -> AsyncGenerator[conversation.AssistantContentDeltaDict]:
+    """Transform Radiance SSE chunks into Home Assistant ChatLog delta dicts."""
+    sent_role = False
+    tool_buffers: dict[int, dict[str, str]] = {}
+
+    async for chunk in stream:
+        delta: conversation.AssistantContentDeltaDict = {}
+        if not sent_role:
+            sent_role = True
+            delta["role"] = "assistant"
+
+        if chunk.reasoning_content:
+            delta["thinking_content"] = chunk.reasoning_content
+        if chunk.content:
+            delta["content"] = chunk.content
+
+        for tc in chunk.tool_calls:
+            buf = tool_buffers.setdefault(
+                tc.index, {"id": "", "name": "", "arguments": ""}
+            )
+            if tc.id:
+                buf["id"] = tc.id
+            if tc.name:
+                buf["name"] += tc.name
+            if tc.arguments:
+                buf["arguments"] += tc.arguments
+
+        if delta:
+            yield delta
+
+    if tool_buffers:
+        tool_inputs = [
+            llm.ToolInput(
+                id=buf["id"] or f"call_{idx}",
+                tool_name=buf["name"],
+                tool_args=_parse_tool_arguments(buf["arguments"]),
+            )
+            for idx, buf in sorted(tool_buffers.items())
+            if buf["name"]
+        ]
+        if tool_inputs:
+            final_delta: conversation.AssistantContentDeltaDict = {
+                "tool_calls": tool_inputs
+            }
+            if not sent_role:
+                final_delta["role"] = "assistant"
+            yield final_delta
+
+
+class RadianceBaseLLMEntity(Entity):
+    """Base entity for Radiance LLM-backed platforms."""
+
+    _attr_has_entity_name = True
+    _attr_name = None
+
+    def __init__(
+        self,
+        entry: RadianceConfigEntry,
+        subentry: ConfigSubentry,
+        *,
+        model_key: str = CONF_MODEL,
+    ) -> None:
+        """Initialize the base entity."""
+        self.entry = entry
+        self.subentry = subentry
+        self._model_key = model_key
+        self._attr_unique_id = subentry.subentry_id
+        model_name = str(
+            subentry.data.get(model_key)
+            or subentry.data.get(CONF_CHAT_MODEL)
+            or subentry.data.get(CONF_MODEL)
+            or "radiance"
+        )
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={(DOMAIN, subentry.subentry_id)},
+            name=subentry.title,
+            manufacturer="Radiance",
+            model=model_name,
+            sw_version=entry.runtime_data.version.version,
+            entry_type=dr.DeviceEntryType.SERVICE,
+            via_device_id=entry.runtime_data.hub_device_id,
+        )
+
+    @property
+    def model_id(self) -> str:
+        """Return the configured Radiance model ID."""
+        return str(
+            self.subentry.data.get(self._model_key)
+            or self.subentry.data.get(CONF_CHAT_MODEL)
+            or self.subentry.data[CONF_MODEL]
+        )
+
+    async def _async_convert_chat_log(
+        self,
+        chat_log: conversation.ChatLog,
+    ) -> list[dict[str, Any]]:
+        """Convert HA ChatLog entries into OpenAI/Radiance message dicts."""
+        card = self.entry.runtime_data.coordinator.get_model_card(self.model_id)
+        allow_docs = (
+            True
+            if card is None or not card.capabilities.is_known
+            else (card.capabilities.documents or True)
+        )
+
+        messages: list[dict[str, Any]] = []
+        for item in chat_log.content:
+            if isinstance(item, conversation.SystemContent):
+                messages.append({"role": "system", "content": item.content})
+            elif isinstance(item, conversation.UserContent):
+                if item.attachments:
+                    attachment_parts = await self.hass.async_add_executor_job(
+                        partial(
+                            encode_attachments,
+                            item.attachments,
+                            allow_documents=allow_docs,
+                        )
+                    )
+                    parts: list[dict[str, Any]] = []
+                    if item.content:
+                        parts.append({"type": "text", "text": item.content})
+                    parts.extend(attachment_parts)
+                    messages.append({"role": "user", "content": parts})
+                else:
+                    messages.append({"role": "user", "content": item.content})
+            elif isinstance(item, conversation.AssistantContent):
+                msg: dict[str, Any] = {"role": "assistant"}
+                if item.content is not None:
+                    msg["content"] = item.content
+                elif not item.tool_calls:
+                    msg["content"] = ""
+                if item.tool_calls:
+                    msg["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.tool_name,
+                                "arguments": json_dumps(tc.tool_args),
+                            },
+                        }
+                        for tc in item.tool_calls
+                    ]
+                messages.append(msg)
+            elif isinstance(item, conversation.ToolResultContent):
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": item.tool_call_id,
+                        "name": item.tool_name,
+                        "content": json_dumps(
+                            {
+                                "data": item.result.data,
+                                "error": item.result.error,
+                            }
+                        ),
+                    }
+                )
+        return messages
+
+    async def _async_handle_chat_log(
+        self,
+        chat_log: conversation.ChatLog,
+        *,
+        structure_name: str | None = None,
+        structure: probatio.Schema | None = None,
+    ) -> None:
+        """Stream a chat completion (with tool-call loop) into chat_log."""
+        options = self.subentry.data
+        client = self.entry.runtime_data.client
+        model = self.model_id
+
+        tools: list[dict[str, Any]] | None = None
+        if chat_log.llm_api and chat_log.llm_api.tools:
+            tools = [
+                format_tool(tool, chat_log.llm_api.custom_serializer)
+                for tool in chat_log.llm_api.tools
+            ]
+
+        response_format: dict[str, Any] | None = None
+        if structure is not None:
+            schema = probatio.to_openapi(
+                structure,
+                custom_serializer=(
+                    chat_log.llm_api.custom_serializer
+                    if chat_log.llm_api
+                    else llm.selector_serializer
+                ),
+                openapi_version="3.1.0",
+            )
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": structure_name or "response",
+                    "schema": schema,
+                    "strict": True,
+                },
+            }
+
+        thinking_params = build_thinking_params(options)
+        max_history = int(options.get(CONF_MAX_HISTORY, DEFAULT_MAX_HISTORY))
+        send_session_id = bool(
+            options.get(CONF_SEND_SESSION_ID, DEFAULT_SEND_SESSION_ID)
+        )
+        session_id = chat_log.conversation_id if send_session_id else None
+
+        for _iteration in range(MAX_TOOL_ITERATIONS):
+            messages = await self._async_convert_chat_log(chat_log)
+            messages = _trim_messages(messages, max_history)
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                **thinking_params,
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["parallel_tool_calls"] = bool(
+                    options.get(CONF_PARALLEL_TOOL_CALLS, DEFAULT_PARALLEL_TOOL_CALLS)
+                )
+            if response_format is not None:
+                payload["response_format"] = response_format
+            if (max_tokens := options.get(CONF_MAX_TOKENS)) and int(max_tokens) > 0:
+                payload["max_tokens"] = int(max_tokens)
+            if (temp := options.get(CONF_TEMPERATURE)) is not None:
+                payload["temperature"] = float(temp)
+            if (top_p := options.get(CONF_TOP_P)) is not None:
+                payload["top_p"] = float(top_p)
+            if session_id:
+                payload["session_id"] = session_id
+
+            try:
+                stream = client.chat_completion_stream(payload, session_id=session_id)
+                async for _content in chat_log.async_add_delta_content_stream(
+                    self.entity_id, _transform_stream(stream)
+                ):
+                    pass
+            except RadianceModelLoadError as err:
+                LOGGER.error("Radiance model %s failed to load: %s", model, err)
+                raise HomeAssistantError(
+                    f"Radiance model '{model}' could not be loaded: {err.message}"
+                ) from err
+            except RadianceError as err:
+                LOGGER.error("Error communicating with Radiance: %s", err)
+                raise HomeAssistantError(
+                    f"Error talking to Radiance: {err.message}"
+                ) from err
+
+            if not chat_log.unresponded_tool_results:
+                break
