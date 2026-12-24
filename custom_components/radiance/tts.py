@@ -13,7 +13,8 @@ from homeassistant.components.tts import (
     Voice,
 )
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, TemplateError
+from homeassistant.helpers import template
 
 from .client import RadianceError
 from .const import (
@@ -27,6 +28,7 @@ from .const import (
     DEFAULT_SPLIT_GRANULARITY,
     DEFAULT_TTS_SPEED,
     DEFAULT_TTS_STREAMING,
+    LOGGER,
     SUBENTRY_TTS,
 )
 from .entity import RadianceBaseLLMEntity
@@ -77,6 +79,7 @@ SUPPORTED_LANGUAGES: list[str] = [
 SUPPORTED_OPTIONS: list[str] = [
     TextToSpeechCommonOption.VOICE,
     TextToSpeechCommonOption.PREFERRED_FORMAT,
+    CONF_INSTRUCTIONS,
 ]
 
 
@@ -141,10 +144,25 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
         """Return discovered voice library and built-in voices."""
         return self._voices or None
 
+    def _render_configured_instructions(self) -> str | None:
+        raw = self.subentry.data.get(CONF_INSTRUCTIONS)
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            rendered = template.Template(raw, self.hass).async_render(
+                parse_result=False
+            )
+        except TemplateError as err:
+            raise HomeAssistantError(
+                f"Error rendering Radiance TTS instructions template: {err}"
+            ) from err
+        text = str(rendered).strip()
+        return text or None
+
     @property
     @override
     def default_options(self) -> Mapping[str, Any]:
-        """Return default TTS options."""
+        """Return default TTS options, including rendered instructions for caching."""
         opts: dict[str, Any] = {
             TextToSpeechCommonOption.PREFERRED_FORMAT: "wav",
         }
@@ -153,6 +171,11 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
             opts[TextToSpeechCommonOption.VOICE] = configured_voice.strip()
         elif self._voices:
             opts[TextToSpeechCommonOption.VOICE] = self._voices[0].voice_id
+        try:
+            if instructions := self._render_configured_instructions():
+                opts[CONF_INSTRUCTIONS] = instructions
+        except HomeAssistantError as err:
+            LOGGER.warning("Skipping invalid TTS instructions template: %s", err)
         return opts
 
     def _resolve_voice(self, options: Mapping[str, Any]) -> str | None:
@@ -163,11 +186,13 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
             return voice.strip()
         return None
 
-    def _resolve_instructions(self) -> str | None:
-        instr = self.subentry.data.get(CONF_INSTRUCTIONS)
-        if isinstance(instr, str) and instr.strip():
-            return instr.strip()
-        return None
+    def _resolve_instructions(self, options: Mapping[str, Any]) -> str | None:
+        if CONF_INSTRUCTIONS in options:
+            instr = options[CONF_INSTRUCTIONS]
+            if isinstance(instr, str) and instr.strip():
+                return instr.strip()
+            return None
+        return self._render_configured_instructions()
 
     def _resolve_speed(self) -> float | None:
         raw = self.subentry.data.get(CONF_TTS_SPEED, DEFAULT_TTS_SPEED)
@@ -190,7 +215,7 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
         client = self.entry.runtime_data.client
         model = self.model_id
         voice = self._resolve_voice(request.options)
-        instructions = self._resolve_instructions()
+        instructions = self._resolve_instructions(request.options)
         split_granularity = self._resolve_split_granularity()
         speed = self._resolve_speed()
 
@@ -230,7 +255,7 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
                 self.model_id,
                 message,
                 voice=self._resolve_voice(options),
-                instructions=self._resolve_instructions(),
+                instructions=self._resolve_instructions(options),
                 language=lang_param,
                 speed=self._resolve_speed(),
                 split_granularity=self._resolve_split_granularity(),

@@ -8,19 +8,28 @@ from typing import Final
 DOMAIN: Final = "radiance"
 LOGGER: Final = logging.getLogger(__package__)
 
-# Hub config entry keys
+# Server config entry keys
 CONF_URL: Final = "url"
 CONF_API_KEY: Final = "api_key"
-CONF_VERIFY_SSL: Final = "verify_ssl"
+CONF_SKIP_SSL_VALIDATION: Final = "skip_ssl_validation"
 CONF_ENABLE_FLEET_MONITORING: Final = "enable_fleet_monitoring"
 
 DEFAULT_NAME: Final = "Radiance"
 DEFAULT_URL: Final = "http://localhost:8000"
-DEFAULT_VERIFY_SSL: Final = True
+DEFAULT_SKIP_SSL_VALIDATION: Final = False
 DEFAULT_ENABLE_FLEET_MONITORING: Final = True
 DEFAULT_SCAN_INTERVAL_SECONDS: Final = 30
 DEFAULT_CONNECT_TIMEOUT: Final = 10.0
 DEFAULT_REQUEST_TIMEOUT: Final = 300.0
+
+# Config flow section keys
+SECTION_ADVANCED_SETTINGS: Final = "advanced_settings"
+SECTION_MODEL_SETTINGS: Final = "model_settings"
+SECTION_REASONING_SETTINGS: Final = "reasoning_settings"
+SECTION_IMAGE_SETTINGS: Final = "image_settings"
+SECTION_SPEECH_SETTINGS: Final = "speech_settings"
+SECTION_STREAMING_SETTINGS: Final = "streaming_settings"
+SECTION_RECOGNITION_CONTEXT: Final = "recognition_context"
 
 # Subentry types
 SUBENTRY_CONVERSATION: Final = "conversation"
@@ -55,6 +64,13 @@ CONF_PREWARM_MODE: Final = "prewarm_mode"
 THINKING_MODE_DEFAULT: Final = "default"
 THINKING_MODE_OFF: Final = "off"
 THINKING_MODE_EFFORT: Final = "effort"
+REASONING_EFFORT_OPTIONS: Final[tuple[str, ...]] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+)
 
 # Prefix-cache prewarm modes
 PREWARM_MODE_OFF: Final = "off"
@@ -71,6 +87,16 @@ CONF_IMAGE_SIZE: Final = "image_size"
 CONF_IMAGE_STEPS: Final = "image_steps"
 CONF_IMAGE_GUIDANCE: Final = "image_guidance"
 DEFAULT_IMAGE_SIZE: Final = "auto"
+IMAGE_SIZE_PRESETS: Final[tuple[str, ...]] = (
+    "auto",
+    "512x512",
+    "768x768",
+    "1024x1024",
+    "1024x768",
+    "768x1024",
+    "1280x720",
+    "720x1280",
+)
 
 # TTS options
 CONF_VOICE: Final = "voice"
@@ -96,6 +122,13 @@ CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
 CONF_STT_PRESEED_PERSONS: Final = "preseed_persons"
 DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "low"
+STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
 DEFAULT_STT_PRESEED_EXPOSED_ENTITIES: Final = False
 DEFAULT_STT_PRESEED_AREAS_FLOORS: Final = False
 DEFAULT_STT_PRESEED_PERSONS: Final = False

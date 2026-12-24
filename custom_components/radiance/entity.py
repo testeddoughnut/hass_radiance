@@ -25,6 +25,7 @@ from . import WarmCacheStatus
 from .client import ChatStreamChunk, RadianceError, RadianceModelLoadError
 from .const import (
     CONF_CHAT_MODEL,
+    CONF_IMAGE_MODEL,
     CONF_MAX_HISTORY,
     CONF_MAX_TOKENS,
     CONF_MODEL,
@@ -372,6 +373,7 @@ class RadianceBaseLLMEntity(Entity):
         model_name = str(
             subentry.data.get(model_key)
             or subentry.data.get(CONF_CHAT_MODEL)
+            or subentry.data.get(CONF_IMAGE_MODEL)
             or subentry.data.get(CONF_MODEL)
             or "radiance"
         )
@@ -382,7 +384,7 @@ class RadianceBaseLLMEntity(Entity):
             model=model_name,
             sw_version=entry.runtime_data.version.version,
             entry_type=dr.DeviceEntryType.SERVICE,
-            via_device_id=entry.runtime_data.hub_device_id,
+            via_device_id=entry.runtime_data.server_device_id,
         )
 
     @property
@@ -391,6 +393,7 @@ class RadianceBaseLLMEntity(Entity):
         return str(
             self.subentry.data.get(self._model_key)
             or self.subentry.data.get(CONF_CHAT_MODEL)
+            or self.subentry.data.get(CONF_IMAGE_MODEL)
             or self.subentry.data[CONF_MODEL]
         )
 

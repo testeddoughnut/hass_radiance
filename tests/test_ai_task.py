@@ -141,6 +141,47 @@ async def test_ai_task_generate_and_edit_image(
     assert mock_radiance.edit_requests[0]["files"][0][1] == "source.png"
 
 
+async def test_ai_task_image_only_entity(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Image-only AI Task entities expose GENERATE_IMAGE without GENERATE_DATA or prewarm."""
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_AI_TASK_DATA,
+            title="Image Studio",
+            unique_id=None,
+            data={
+                CONF_IMAGE_MODEL: "qwen-image",
+                CONF_IMAGE_SIZE: "512x512",
+            },
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    state = hass.states.get("ai_task.image_studio")
+    assert state is not None
+    supported = state.attributes["supported_features"]
+    assert supported & ai_task.AITaskEntityFeature.GENERATE_IMAGE
+    assert not (supported & ai_task.AITaskEntityFeature.GENERATE_DATA)
+    assert "ai_task.image_studio" in entry.runtime_data.warmable_entities
+    assert (
+        await entry.runtime_data.warmable_entities[
+            "ai_task.image_studio"
+        ].async_warm_cache(force=True)
+        is False
+    )
+    assert hass.states.get("binary_sensor.image_studio_prefix_cache_warmed") is None
+
+    gen_res = await ai_task.async_generate_image(
+        hass,
+        task_name="render_icon",
+        entity_id="ai_task.image_studio",
+        instructions="A minimalist sun icon",
+    )
+    assert gen_res["model"] == "qwen-image"
+    assert mock_radiance.image_requests[0]["size"] == "512x512"
+
+
 async def test_ai_task_decision_evaluation_systemone(
     hass: HomeAssistant,
     mock_radiance: MockRadianceServer,

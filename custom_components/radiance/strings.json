@@ -2,36 +2,72 @@
   "config": {
     "step": {
       "user": {
-        "title": "Connect to Radiance",
-        "description": "Enter the URL of your Radiance inference server.",
+        "title": "Connect to Radiance server",
+        "description": "Enter the connection details for your Radiance inference server.",
         "data": {
           "url": "Server URL",
-          "api_key": "API key (optional)",
-          "verify_ssl": "Verify SSL certificate",
-          "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+          "api_key": "API key"
+        },
+        "data_description": {
+          "url": "Base address of your Radiance server, including protocol and port. Any trailing /v1 path is stripped automatically.",
+          "api_key": "Optional bearer token if authentication is enabled on Radiance. Also required for GPU and fleet monitoring on multi-model servers."
+        },
+        "sections": {
+          "advanced_settings": {
+            "name": "Advanced settings",
+            "description": "TLS validation and server monitoring options.",
+            "data": {
+              "skip_ssl_validation": "Skip SSL certificate validation",
+              "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+            },
+            "data_description": {
+              "skip_ssl_validation": "Ignore TLS certificate errors when connecting over HTTPS (for example, self-signed local certificates). Leave disabled unless required.",
+              "enable_fleet_monitoring": "Poll /admin/fleet for GPU VRAM, utilization, temperature, power, and model load sensors. Automatically disabled if unauthorized or unavailable."
+            }
+          }
         }
       },
       "reauth_confirm": {
-        "title": "Reauthenticate Radiance",
+        "title": "Reauthenticate Radiance server",
         "description": "The API key for your Radiance server was rejected.",
         "data": {
           "api_key": "API key"
+        },
+        "data_description": {
+          "api_key": "Enter a valid API key for your Radiance server, or leave blank if authentication was disabled."
         }
       },
       "reconfigure": {
-        "title": "Reconfigure Radiance",
+        "title": "Reconfigure Radiance server",
+        "description": "Update the connection or monitoring settings for your Radiance server.",
         "data": {
           "url": "Server URL",
-          "api_key": "API key (optional)",
-          "verify_ssl": "Verify SSL certificate",
-          "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+          "api_key": "API key"
+        },
+        "data_description": {
+          "url": "Base address of your Radiance server, including protocol and port. Any trailing /v1 path is stripped automatically.",
+          "api_key": "Optional bearer token if authentication is enabled on Radiance. Also required for GPU and fleet monitoring on multi-model servers."
+        },
+        "sections": {
+          "advanced_settings": {
+            "name": "Advanced settings",
+            "description": "TLS validation and server monitoring options.",
+            "data": {
+              "skip_ssl_validation": "Skip SSL certificate validation",
+              "enable_fleet_monitoring": "Enable GPU and fleet monitoring"
+            },
+            "data_description": {
+              "skip_ssl_validation": "Ignore TLS certificate errors when connecting over HTTPS (for example, self-signed local certificates). Leave disabled unless required.",
+              "enable_fleet_monitoring": "Poll /admin/fleet for GPU VRAM, utilization, temperature, power, and model load sensors. Automatically disabled if unauthorized or unavailable."
+            }
+          }
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to the Radiance server.",
       "invalid_auth": "Invalid API key.",
-      "invalid_url": "Invalid URL. Use http://<host>:<port> or https://<host>.",
+      "invalid_url": "Invalid URL. Include the protocol and host (for example, http or https with host and port).",
       "not_radiance": "The server responded, but it does not appear to be Radiance.",
       "unknown": "Unexpected error."
     },
@@ -51,21 +87,64 @@
       "step": {
         "init": {
           "title": "Radiance Conversation Agent",
+          "description": "Configure how this conversation agent uses a Radiance chat model, instructions, and Home Assistant tools.",
           "data": {
             "name": "Name",
             "model": "Model",
             "prompt": "Instructions",
-            "llm_hass_api": "Control Home Assistant",
-            "max_tokens": "Max output tokens (0 = server default)",
-            "max_history": "Max history messages",
-            "temperature": "Temperature",
-            "top_p": "Top P",
-            "thinking_mode": "Thinking / reasoning mode",
-            "reasoning_effort": "Reasoning effort",
-            "reasoning_max_tokens": "Max thinking tokens (0 = unlimited)",
-            "parallel_tool_calls": "Allow parallel tool calls",
-            "send_session_id": "Send conversation session ID",
-            "prewarm_mode": "Prefix-cache pre-warming"
+            "llm_hass_api": "AI tools"
+          },
+          "data_description": {
+            "name": "Friendly name for this conversation agent in Home Assistant.",
+            "model": "Chat model to serve responses. Unloaded models show unknown capabilities until loaded; you can also enter a custom model ID, alias, or base:lora name.",
+            "prompt": "System prompt instructing how the assistant should respond. Supports Home Assistant Jinja templates; avoid rapidly changing values (such as timestamps) when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
+            "llm_hass_api": "**Device control** only accesses entities exposed to voice assistants. **Home Assistant (Admin)** accesses everything and only works for administrators, not voice assistant devices."
+          },
+          "sections": {
+            "model_settings": {
+              "name": "Model & sampling settings",
+              "description": "Control token limits, conversation history, and sampling parameters.",
+              "data": {
+                "temperature": "Temperature",
+                "top_p": "Top P",
+                "max_tokens": "Max output tokens",
+                "max_history": "Max history messages"
+              },
+              "data_description": {
+                "temperature": "Controls response randomness. Lower values are more deterministic; leave blank for the server default.",
+                "top_p": "Nucleus sampling cutoff. Leave blank for the server default.",
+                "max_tokens": "Maximum tokens to generate per reply. Leave blank or set to 0 for the server default.",
+                "max_history": "Maximum number of recent messages kept in conversation context. Set to 0 to send full history."
+              }
+            },
+            "reasoning_settings": {
+              "name": "Thinking & reasoning",
+              "description": "Configure reasoning depth and token budgets for thinking models.",
+              "data": {
+                "thinking_mode": "Thinking mode",
+                "reasoning_effort": "Reasoning effort",
+                "reasoning_max_tokens": "Max thinking tokens"
+              },
+              "data_description": {
+                "thinking_mode": "Control whether reasoning models think before replying. Disabling thinking reduces latency for voice assistants.",
+                "reasoning_effort": "Depth of reasoning to request. You can also enter a custom level supported by your model.",
+                "reasoning_max_tokens": "Limit tokens spent reasoning before responding (useful for voice latency). Leave blank or set to 0 for unlimited."
+              }
+            },
+            "advanced_settings": {
+              "name": "Tools, caching & sessions",
+              "description": "Advanced tool calling, session tracking, and prefix-cache options.",
+              "data": {
+                "parallel_tool_calls": "Parallel tool calls",
+                "send_session_id": "Send conversation session ID",
+                "prewarm_mode": "Prefix-cache pre-warming"
+              },
+              "data_description": {
+                "parallel_tool_calls": "Allow the model to call multiple tools in a single turn. Disable if a smaller local model struggles with parallel calls.",
+                "send_session_id": "Send Home Assistant's conversation ID to Radiance for session tracking and multimodal vision-cache reuse.",
+                "prewarm_mode": "Pre-compute Radiance's KV prefix cache for the system prompt and tools. **When model is loaded** never wakes cold models; **Always** wakes the model on startup or server restart."
+              }
+            }
           }
         }
       },
@@ -81,22 +160,94 @@
         "user": "Add AI Task",
         "reconfigure": "Reconfigure AI Task"
       },
+      "error": {
+        "model_required": "Select at least a text and vision model or an image generation model."
+      },
       "step": {
         "init": {
           "title": "Radiance AI Task",
+          "description": "Choose a text/vision model, an image generation model, or both. The next step shows only options applicable to the selected model(s).",
           "data": {
             "name": "Name",
-            "chat_model": "Text / Vision model",
-            "image_model": "Image generation model (optional)",
-            "image_size": "Default image size (auto or WIDTHxHEIGHT)",
-            "image_steps": "Inference steps (0 = model default)",
-            "image_guidance": "Guidance scale",
-            "llm_hass_api": "Home Assistant tools",
-            "max_tokens": "Max output tokens (0 = server default)",
-            "temperature": "Temperature",
-            "thinking_mode": "Thinking / reasoning mode",
-            "reasoning_effort": "Reasoning effort",
-            "prewarm_mode": "Prefix-cache pre-warming"
+            "chat_model": "Text and vision model",
+            "image_model": "Image generation model"
+          },
+          "data_description": {
+            "name": "Friendly name for this AI Task entity.",
+            "chat_model": "Optional model for Generate Data tasks, structured JSON output, and attachment analysis. Leave blank for an image-only AI Task.",
+            "image_model": "Optional model for Generate Image and image editing tasks. Leave blank for a text-only AI Task (or if the chat model natively generates images)."
+          }
+        },
+        "options": {
+          "title": "AI Task Options",
+          "description": "Configure options supported by the selected model(s).",
+          "data": {
+            "llm_hass_api": "AI tools",
+            "image_size": "Default image size",
+            "image_steps": "Inference steps",
+            "image_guidance": "Guidance scale"
+          },
+          "data_description": {
+            "llm_hass_api": "Optional default tools for Generate Data tasks when none are supplied by the caller. **Device control** accesses exposed entities; **Home Assistant (Admin)** requires an administrator context.",
+            "image_size": "Choose Automatic for the model default, pick a preset, or enter a custom WIDTHxHEIGHT (automatically snapped to the model's supported size multiple).",
+            "image_steps": "Number of denoising steps. Leave blank or set to 0 for the model default.",
+            "image_guidance": "Prompt adherence strength (CFG scale). Leave blank for the model default."
+          },
+          "sections": {
+            "image_settings": {
+              "name": "Image generation",
+              "description": "Default size, steps, and guidance parameters for Generate Image and image editing tasks.",
+              "data": {
+                "image_size": "Default image size",
+                "image_steps": "Inference steps",
+                "image_guidance": "Guidance scale"
+              },
+              "data_description": {
+                "image_size": "Choose Automatic for the model default, pick a preset, or enter a custom WIDTHxHEIGHT (automatically snapped to the model's supported size multiple).",
+                "image_steps": "Number of denoising steps. Leave blank or set to 0 for the model default.",
+                "image_guidance": "Prompt adherence strength (CFG scale). Leave blank for the model default."
+              }
+            },
+            "model_settings": {
+              "name": "Model & sampling settings",
+              "description": "Control token limits and sampling parameters for text and structured data generation.",
+              "data": {
+                "temperature": "Temperature",
+                "top_p": "Top P",
+                "max_tokens": "Max output tokens"
+              },
+              "data_description": {
+                "temperature": "Controls response randomness. Lower values are more deterministic; leave blank for the server default.",
+                "top_p": "Nucleus sampling cutoff. Leave blank for the server default.",
+                "max_tokens": "Maximum tokens to generate per response. Leave blank or set to 0 for the server default."
+              }
+            },
+            "reasoning_settings": {
+              "name": "Thinking & reasoning",
+              "description": "Configure reasoning depth and token budgets for thinking models.",
+              "data": {
+                "thinking_mode": "Thinking mode",
+                "reasoning_effort": "Reasoning effort",
+                "reasoning_max_tokens": "Max thinking tokens"
+              },
+              "data_description": {
+                "thinking_mode": "Control whether reasoning models think before replying.",
+                "reasoning_effort": "Depth of reasoning to request. You can also enter a custom level supported by your model.",
+                "reasoning_max_tokens": "Limit tokens spent reasoning before responding. Leave blank or set to 0 for unlimited."
+              }
+            },
+            "advanced_settings": {
+              "name": "Tools & caching",
+              "description": "Tool calling and prefix-cache pre-warming options.",
+              "data": {
+                "parallel_tool_calls": "Parallel tool calls",
+                "prewarm_mode": "Prefix-cache pre-warming"
+              },
+              "data_description": {
+                "parallel_tool_calls": "Allow the model to call multiple tools in a single turn. Disable if a smaller local model struggles with parallel calls.",
+                "prewarm_mode": "Pre-compute Radiance's KV prefix cache for the system prompt and tools. **When model is loaded** never wakes cold models; **Always** wakes the model on startup or server restart."
+              }
+            }
           }
         }
       },
@@ -115,9 +266,14 @@
       "step": {
         "init": {
           "title": "Radiance Decision / Evaluation",
+          "description": "Configure a native Radiance decision model for AI Task evaluations (yes/no, multiple choice, and scoring via /v1/systemone).",
           "data": {
             "name": "Name",
             "model": "Decision model"
+          },
+          "data_description": {
+            "name": "Friendly name for this evaluation entity.",
+            "model": "Must be a native decision model served through Radiance's /v1/systemone endpoint."
           }
         }
       },
@@ -136,15 +292,36 @@
       "step": {
         "init": {
           "title": "Radiance Text-to-Speech",
+          "description": "Configure a Radiance speech synthesis model for Assist voice responses and TTS actions.",
           "data": {
             "name": "Name",
             "model": "Speech model",
-            "voice": "Default voice (optional)",
-            "instructions": "Voice instructions (optional)",
-            "streaming": "Enable low-latency WebSocket streaming",
-            "split_granularity": "Streaming split granularity",
-            "speed": "Speech speed (1.0 = default)",
-            "language": "Language (batch mode, optional)"
+            "voice": "Default voice",
+            "instructions": "Voice instructions"
+          },
+          "data_description": {
+            "name": "Friendly name for this TTS engine.",
+            "model": "Radiance text-to-speech model. Unloaded models show unknown capabilities until loaded.",
+            "voice": "Voice used when none is chosen by the pipeline or action. Leave blank for the model default.",
+            "instructions": "Optional style instructions (tone, emotion, pacing) for models that support them. Supports Home Assistant Jinja templates (for example, adjusting tone during quiet hours)."
+          },
+          "sections": {
+            "speech_settings": {
+              "name": "Streaming & speech settings",
+              "description": "Configure WebSocket streaming, text splitting, speech rate, and batch language.",
+              "data": {
+                "streaming": "Low-latency WebSocket streaming",
+                "split_granularity": "Text split granularity",
+                "speed": "Speech speed",
+                "language": "Language (batch mode)"
+              },
+              "data_description": {
+                "streaming": "Stream synthesized audio as text arrives from the LLM. Disable to synthesize complete responses over HTTP.",
+                "split_granularity": "How Radiance chunks text before synthesis. Clause minimizes time-to-first-audio; Sentence preserves longer phrasing.",
+                "speed": "Speech rate multiplier (1.0 is normal speed). Only sent to Radiance when different from 1.0.",
+                "language": "Optional language code for non-streaming HTTP TTS calls. Ignored during WebSocket streaming."
+              }
+            }
           }
         }
       },
@@ -163,18 +340,50 @@
       "step": {
         "init": {
           "title": "Radiance Speech-to-Text",
+          "description": "Configure a Radiance speech-to-text model for Assist voice input and audio transcription.",
           "data": {
             "name": "Name",
-            "model": "ASR model",
-            "streaming": "Enable low-latency realtime WebSocket streaming",
-            "language": "Forced language code (leave blank for auto/HA language)",
-            "prompt": "Recognition context prompt (optional)",
-            "keywords": "Comma-separated keywords (optional)",
-            "preseed_exposed_entities": "Preseed exposed device & entity names",
-            "preseed_areas_floors": "Preseed area & floor names",
-            "preseed_persons": "Preseed person names",
-            "delay": "Streaming settle delay",
-            "prewarm_mode": "Prefix-cache pre-warming"
+            "model": "Transcription model",
+            "language": "Language"
+          },
+          "data_description": {
+            "name": "Friendly name for this STT engine.",
+            "model": "Radiance speech-to-text model. Unloaded models show unknown capabilities until loaded.",
+            "language": "Optional language code (for example, en) to force transcription language. Leave blank to follow the Assist pipeline language, or enter auto for automatic detection."
+          },
+          "sections": {
+            "streaming_settings": {
+              "name": "Streaming & caching",
+              "description": "Configure realtime WebSocket transcription latency and prefix-cache pre-warming.",
+              "data": {
+                "streaming": "Realtime WebSocket streaming",
+                "delay": "Streaming settle delay",
+                "prewarm_mode": "Prefix-cache pre-warming"
+              },
+              "data_description": {
+                "streaming": "Stream 16-bit mono PCM audio live over WebSocket for partial transcripts and low latency. Disable to transcribe buffered audio over HTTP.",
+                "delay": "How long realtime streaming waits before finalizing partial words. Lower values respond faster; higher values improve phrasing accuracy.",
+                "prewarm_mode": "Pre-compute Radiance's KV cache for the recognition context and keywords on chat-capable speech-to-text models."
+              }
+            },
+            "recognition_context": {
+              "name": "Recognition context & vocabulary",
+              "description": "Improve recognition accuracy for household names, rooms, devices, and uncommon words.",
+              "data": {
+                "prompt": "Context prompt",
+                "keywords": "Custom keywords",
+                "preseed_exposed_entities": "Preseed exposed device and entity names",
+                "preseed_areas_floors": "Preseed area and floor names",
+                "preseed_persons": "Preseed person names"
+              },
+              "data_description": {
+                "prompt": "Optional context or spelling hints sent to the speech model. Supports Home Assistant Jinja templates; avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
+                "keywords": "Specific names, places, or terms to bias transcription toward.",
+                "preseed_exposed_entities": "Automatically include names and aliases of entities exposed to Assist as recognition keywords.",
+                "preseed_areas_floors": "Automatically include Home Assistant area and floor names and aliases as recognition keywords.",
+                "preseed_persons": "Automatically include Home Assistant person names as recognition keywords."
+              }
+            }
           }
         }
       },
@@ -182,6 +391,59 @@
         "entry_not_loaded": "Cannot add subentry while Radiance is not loaded.",
         "cannot_connect": "Unable to fetch models from Radiance.",
         "reconfigure_successful": "STT engine updated."
+      }
+    }
+  },
+  "selector": {
+    "thinking_mode": {
+      "options": {
+        "default": "Model default",
+        "off": "Disabled",
+        "effort": "Reasoning effort"
+      }
+    },
+    "reasoning_effort": {
+      "options": {
+        "none": "None",
+        "minimal": "Minimal",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      }
+    },
+    "prewarm_mode": {
+      "options": {
+        "off": "Off",
+        "when_loaded": "When model is loaded",
+        "always": "Always (wake on startup/restart)"
+      }
+    },
+    "split_granularity": {
+      "options": {
+        "clause": "Clause (lowest latency)",
+        "sentence": "Sentence",
+        "none": "None (full text)"
+      }
+    },
+    "stt_delay": {
+      "options": {
+        "minimal": "Minimal",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
+        "xhigh": "Very high"
+      }
+    },
+    "image_size": {
+      "options": {
+        "auto": "Automatic (model default)",
+        "512x512": "512 × 512",
+        "768x768": "768 × 768",
+        "1024x1024": "1024 × 1024",
+        "1024x768": "1024 × 768 (4:3)",
+        "768x1024": "768 × 1024 (3:4)",
+        "1280x720": "1280 × 720 (16:9)",
+        "720x1280": "720 × 1280 (9:16)"
       }
     }
   },

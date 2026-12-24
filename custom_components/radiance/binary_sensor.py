@@ -44,7 +44,7 @@ async def async_setup_entry(
 
     for subentry in entry.subentries.values():
         model_key = PREWARM_SUBENTRY_MODEL_KEYS.get(subentry.subentry_type)
-        if model_key is None:
+        if model_key is None or not subentry.data.get(model_key):
             continue
         async_add_entities(
             [
@@ -126,7 +126,7 @@ class RadianceCacheWarmedBinarySensor(
             model=self._model_id,
             sw_version=entry.runtime_data.version.version,
             entry_type=dr.DeviceEntryType.SERVICE,
-            via_device_id=entry.runtime_data.hub_device_id,
+            via_device_id=entry.runtime_data.server_device_id,
         )
         self._unsub_warm: Callable[[], None] | None = None
 

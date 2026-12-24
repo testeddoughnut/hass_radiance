@@ -27,10 +27,10 @@ from .client import (
 from .const import (
     CONF_API_KEY,
     CONF_ENABLE_FLEET_MONITORING,
+    CONF_SKIP_SSL_VALIDATION,
     CONF_URL,
-    CONF_VERIFY_SSL,
     DEFAULT_ENABLE_FLEET_MONITORING,
-    DEFAULT_VERIFY_SSL,
+    DEFAULT_SKIP_SSL_VALIDATION,
     DOMAIN,
     SERVICE_WARM_CACHE,
 )
@@ -81,7 +81,7 @@ class RadianceRuntimeData:
     client: RadianceClient
     coordinator: RadianceCoordinator
     version: ServerVersion
-    hub_device_id: str
+    server_device_id: str
     warmable_entities: dict[str, RadiancePrewarmEntity] = field(default_factory=dict)
     warm_status: dict[str, WarmCacheStatus] = field(default_factory=dict)
     _warm_listeners: dict[str, set[Callable[[], None]]] = field(default_factory=dict)
@@ -150,12 +150,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadianceConfigEntry) -> 
     """Set up Radiance from a config entry."""
     url: str = entry.data[CONF_URL]
     api_key: str | None = entry.data.get(CONF_API_KEY)
-    verify_ssl: bool = entry.data.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
+    skip_ssl_validation: bool = bool(
+        entry.data.get(CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION)
+    )
     enable_fleet: bool = entry.data.get(
         CONF_ENABLE_FLEET_MONITORING, DEFAULT_ENABLE_FLEET_MONITORING
     )
 
-    session = async_get_clientsession(hass, verify_ssl=verify_ssl)
+    session = async_get_clientsession(hass, verify_ssl=not skip_ssl_validation)
     client = RadianceClient(url, session, api_key=api_key)
 
     try:
@@ -176,9 +178,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadianceConfigEntry) -> 
     )
     await coordinator.async_config_entry_first_refresh()
 
-    # Register hub device
+    # Register server device
     device_registry = dr.async_get(hass)
-    hub_device = device_registry.async_get_or_create(
+    server_device = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.entry_id)},
         manufacturer="Radiance",
@@ -192,7 +194,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadianceConfigEntry) -> 
         client=client,
         coordinator=coordinator,
         version=version,
-        hub_device_id=hub_device.id,
+        server_device_id=server_device.id,
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

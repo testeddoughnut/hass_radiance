@@ -64,7 +64,7 @@ async def test_stt_realtime_streaming_with_partials(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: "Smart home commands",
-                CONF_STT_KEYWORDS: "kitchen, bedroom",
+                CONF_STT_KEYWORDS: ["kitchen", "bedroom"],
                 CONF_STT_DELAY: "low",
             },
         )
@@ -186,7 +186,7 @@ async def test_stt_dynamic_preseed_realtime_and_dedup(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: "Keep custom prompt intact.",
-                CONF_STT_KEYWORDS: "living room, Radiance",
+                CONF_STT_KEYWORDS: ["living room", "Radiance"],
                 CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
                 CONF_STT_PRESEED_AREAS_FLOORS: True,
                 CONF_STT_PRESEED_PERSONS: True,
@@ -254,7 +254,7 @@ async def test_stt_batch_merges_prompt_and_preseeded_keywords(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: False,
                 CONF_STT_PROMPT: "Household voice commands",
-                CONF_STT_KEYWORDS: "Sonos",
+                CONF_STT_KEYWORDS: ["Sonos"],
                 CONF_STT_PRESEED_PERSONS: True,
             },
         )
@@ -316,7 +316,7 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
             data={
                 CONF_MODEL: "qwen3-asr",
                 CONF_STT_PROMPT: "Smart home",
-                CONF_STT_KEYWORDS: "Sonos",
+                CONF_STT_KEYWORDS: ["Sonos"],
                 CONF_STT_PRESEED_PERSONS: True,
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
@@ -374,3 +374,43 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
         blocking=True,
     )
     assert len(mock_radiance.chat_requests) == before + 1
+
+
+async def test_stt_jinja_prompt_rendering(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """STT context prompt renders Home Assistant Jinja templates dynamically."""
+    hass.states.async_set("input_text.guest_name", "Alistair")
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Jinja ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: "Current guest: {{ states('input_text.guest_name') }}",
+                CONF_STT_KEYWORDS: ["Sonos"],
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.jinja_asr")
+    assert entity is not None
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    _ = [
+        item
+        async for item in entity.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+    tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert tr_cfg["prompt"] == "Current guest: Alistair"
+    assert tr_cfg["keywords"] == ["Sonos"]

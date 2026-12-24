@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit
 
+from homeassistant import data_entry_flow
 from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
@@ -14,8 +16,10 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import SectionConfig, section
 from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.field_visibility import ConditionOperator
 from homeassistant.helpers.selector import (
     BooleanSelector,
     NumberSelector,
@@ -58,6 +62,7 @@ from .const import (
     CONF_REASONING_EFFORT,
     CONF_REASONING_MAX_TOKENS,
     CONF_SEND_SESSION_ID,
+    CONF_SKIP_SSL_VALIDATION,
     CONF_SPLIT_GRANULARITY,
     CONF_STREAMING,
     CONF_STT_DELAY,
@@ -71,7 +76,6 @@ from .const import (
     CONF_TOP_P,
     CONF_TTS_SPEED,
     CONF_URL,
-    CONF_VERIFY_SSL,
     CONF_VOICE,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_CONVERSATION_NAME,
@@ -82,6 +86,7 @@ from .const import (
     DEFAULT_PARALLEL_TOOL_CALLS,
     DEFAULT_PREWARM_MODE,
     DEFAULT_SEND_SESSION_ID,
+    DEFAULT_SKIP_SSL_VALIDATION,
     DEFAULT_SPLIT_GRANULARITY,
     DEFAULT_STT_DELAY,
     DEFAULT_STT_NAME,
@@ -93,15 +98,24 @@ from .const import (
     DEFAULT_TTS_SPEED,
     DEFAULT_TTS_STREAMING,
     DEFAULT_URL,
-    DEFAULT_VERIFY_SSL,
     DOMAIN,
+    IMAGE_SIZE_PRESETS,
     LOGGER,
     PREWARM_MODE_ALWAYS,
     PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
+    REASONING_EFFORT_OPTIONS,
+    SECTION_ADVANCED_SETTINGS,
+    SECTION_IMAGE_SETTINGS,
+    SECTION_MODEL_SETTINGS,
+    SECTION_REASONING_SETTINGS,
+    SECTION_RECOGNITION_CONTEXT,
+    SECTION_SPEECH_SETTINGS,
+    SECTION_STREAMING_SETTINGS,
     SPLIT_GRANULARITY_CLAUSE,
     SPLIT_GRANULARITY_NONE,
     SPLIT_GRANULARITY_SENTENCE,
+    STT_DELAY_OPTIONS,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
@@ -113,9 +127,57 @@ from .const import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from . import RadianceConfigEntry
+
+_SERVER_SECTION_MAP: dict[str, tuple[str, ...]] = {
+    SECTION_ADVANCED_SETTINGS: (
+        CONF_SKIP_SSL_VALIDATION,
+        CONF_ENABLE_FLEET_MONITORING,
+    ),
+}
+
+_CONVERSATION_SECTION_MAP: dict[str, tuple[str, ...]] = {
+    SECTION_MODEL_SETTINGS: (
+        CONF_TEMPERATURE,
+        CONF_TOP_P,
+        CONF_MAX_TOKENS,
+        CONF_MAX_HISTORY,
+    ),
+    SECTION_REASONING_SETTINGS: (
+        CONF_THINKING_MODE,
+        CONF_REASONING_EFFORT,
+        CONF_REASONING_MAX_TOKENS,
+    ),
+    SECTION_ADVANCED_SETTINGS: (
+        CONF_PARALLEL_TOOL_CALLS,
+        CONF_SEND_SESSION_ID,
+        CONF_PREWARM_MODE,
+    ),
+}
+
+_TTS_SECTION_MAP: dict[str, tuple[str, ...]] = {
+    SECTION_SPEECH_SETTINGS: (
+        CONF_STREAMING,
+        CONF_SPLIT_GRANULARITY,
+        CONF_TTS_SPEED,
+        CONF_LANGUAGE,
+    ),
+}
+
+_STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
+    SECTION_STREAMING_SETTINGS: (
+        CONF_STREAMING,
+        CONF_STT_DELAY,
+        CONF_PREWARM_MODE,
+    ),
+    SECTION_RECOGNITION_CONTEXT: (
+        CONF_STT_PROMPT,
+        CONF_STT_KEYWORDS,
+        CONF_STT_PRESEED_EXPOSED_ENTITIES,
+        CONF_STT_PRESEED_AREAS_FLOORS,
+        CONF_STT_PRESEED_PERSONS,
+    ),
+}
 
 STEP_USER_DATA_SCHEMA = probatio.Schema(
     {
@@ -125,12 +187,21 @@ STEP_USER_DATA_SCHEMA = probatio.Schema(
         probatio.Optional(probatio.Secret(CONF_API_KEY)): TextSelector(
             TextSelectorConfig(type=TextSelectorType.PASSWORD)
         ),
-        probatio.Required(
-            CONF_VERIFY_SSL, default=DEFAULT_VERIFY_SSL
-        ): BooleanSelector(),
-        probatio.Required(
-            CONF_ENABLE_FLEET_MONITORING, default=DEFAULT_ENABLE_FLEET_MONITORING
-        ): BooleanSelector(),
+        probatio.Required(SECTION_ADVANCED_SETTINGS): section(
+            probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_SKIP_SSL_VALIDATION,
+                        default=DEFAULT_SKIP_SSL_VALIDATION,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_ENABLE_FLEET_MONITORING,
+                        default=DEFAULT_ENABLE_FLEET_MONITORING,
+                    ): BooleanSelector(),
+                }
+            ),
+            options=SectionConfig(collapsed=True),
+        ),
     }
 )
 
@@ -143,22 +214,114 @@ STEP_REAUTH_DATA_SCHEMA = probatio.Schema(
 )
 
 
+def _nest_section_data(
+    flat_data: Mapping[str, Any],
+    section_map: Mapping[str, tuple[str, ...]],
+) -> dict[str, Any]:
+    """Reshape flat entry/subentry data into section-nested suggested values."""
+    nested_keys = {key for fields in section_map.values() for key in fields}
+    result: dict[str, Any] = {
+        key: value for key, value in flat_data.items() if key not in nested_keys
+    }
+    for section_key, field_keys in section_map.items():
+        section_values = {key: flat_data[key] for key in field_keys if key in flat_data}
+        if section_values:
+            result[section_key] = section_values
+    return result
+
+
+def _flatten_section_data(
+    user_input: Mapping[str, Any],
+    section_keys: Iterable[str],
+) -> dict[str, Any]:
+    """Flatten section-nested form submission back to flat storage keys."""
+    section_set = set(section_keys)
+    result: dict[str, Any] = {}
+    for key, value in user_input.items():
+        if key in section_set and isinstance(value, Mapping):
+            result.update(value)
+        else:
+            result[key] = value
+    return result
+
+
 def _prewarm_mode_selector() -> SelectSelector:
     """Return the shared prefix-cache pre-warming policy selector."""
     return SelectSelector(
         SelectSelectorConfig(
             options=[
-                SelectOptionDict(value=PREWARM_MODE_OFF, label="Off"),
-                SelectOptionDict(
-                    value=PREWARM_MODE_WHEN_LOADED,
-                    label="When model is loaded",
-                ),
-                SelectOptionDict(
-                    value=PREWARM_MODE_ALWAYS,
-                    label="Always (wake on restart/startup)",
-                ),
+                PREWARM_MODE_OFF,
+                PREWARM_MODE_WHEN_LOADED,
+                PREWARM_MODE_ALWAYS,
             ],
             mode=SelectSelectorMode.DROPDOWN,
+            translation_key="prewarm_mode",
+        )
+    )
+
+
+def _thinking_mode_selector() -> SelectSelector:
+    """Return the shared thinking / reasoning mode selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                THINKING_MODE_DEFAULT,
+                THINKING_MODE_OFF,
+                THINKING_MODE_EFFORT,
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="thinking_mode",
+        )
+    )
+
+
+def _reasoning_effort_selector(efforts: list[str] | None = None) -> SelectSelector:
+    """Return the reasoning effort selector, using model-reported levels if known."""
+    options = efforts if efforts else list(REASONING_EFFORT_OPTIONS)
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=options,
+            custom_value=True,
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="reasoning_effort",
+        )
+    )
+
+
+def _split_granularity_selector() -> SelectSelector:
+    """Return the TTS text split granularity selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                SPLIT_GRANULARITY_CLAUSE,
+                SPLIT_GRANULARITY_SENTENCE,
+                SPLIT_GRANULARITY_NONE,
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="split_granularity",
+        )
+    )
+
+
+def _stt_delay_selector() -> SelectSelector:
+    """Return the STT realtime settle delay selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=list(STT_DELAY_OPTIONS),
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="stt_delay",
+        )
+    )
+
+
+def _image_size_selector() -> SelectSelector:
+    """Return the AI Task image size preset selector with custom WIDTHxHEIGHT input."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=list(IMAGE_SIZE_PRESETS),
+            custom_value=True,
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="image_size",
         )
     )
 
@@ -230,7 +393,7 @@ def _model_select_options(
 
 
 class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Radiance."""
+    """Handle a config flow for connecting to a Radiance server."""
 
     VERSION = 1
     MINOR_VERSION = 1
@@ -239,7 +402,7 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         self,
         url: str,
         api_key: str | None,
-        verify_ssl: bool,
+        skip_ssl_validation: bool,
     ) -> tuple[dict[str, str], str]:
         """Validate Radiance server connectivity and credentials."""
         errors: dict[str, str] = {}
@@ -248,7 +411,7 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         except ValueError:
             return {CONF_URL: "invalid_url"}, url
 
-        session = async_get_clientsession(self.hass, verify_ssl=verify_ssl)
+        session = async_get_clientsession(self.hass, verify_ssl=not skip_ssl_validation)
         client = RadianceClient(normalized, session, api_key=api_key)
         try:
             version, _, _ = await client.probe_server(timeout=10.0)
@@ -275,21 +438,22 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial step."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            api_key = (user_input.get(CONF_API_KEY) or "").strip() or None
-            verify_ssl = bool(user_input.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL))
+            flat = _flatten_section_data(user_input, _SERVER_SECTION_MAP)
+            api_key = (flat.get(CONF_API_KEY) or "").strip() or None
+            skip_ssl_validation = bool(
+                flat.get(CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION)
+            )
             enable_fleet = bool(
-                user_input.get(
-                    CONF_ENABLE_FLEET_MONITORING, DEFAULT_ENABLE_FLEET_MONITORING
-                )
+                flat.get(CONF_ENABLE_FLEET_MONITORING, DEFAULT_ENABLE_FLEET_MONITORING)
             )
             errors, normalized_url = await self._async_validate_connection(
-                user_input[CONF_URL], api_key, verify_ssl
+                flat[CONF_URL], api_key, skip_ssl_validation
             )
             if not errors:
                 self._async_abort_entries_match({CONF_URL: normalized_url})
                 data: dict[str, Any] = {
                     CONF_URL: normalized_url,
-                    CONF_VERIFY_SSL: verify_ssl,
+                    CONF_SKIP_SSL_VALIDATION: skip_ssl_validation,
                     CONF_ENABLE_FLEET_MONITORING: enable_fleet,
                 }
                 if api_key:
@@ -322,11 +486,13 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             api_key = (user_input.get(CONF_API_KEY) or "").strip() or None
-            verify_ssl = bool(
-                reauth_entry.data.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
+            skip_ssl_validation = bool(
+                reauth_entry.data.get(
+                    CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION
+                )
             )
             errors, _ = await self._async_validate_connection(
-                reauth_entry.data[CONF_URL], api_key, verify_ssl
+                reauth_entry.data[CONF_URL], api_key, skip_ssl_validation
             )
             if not errors:
                 updated_data = dict(reauth_entry.data)
@@ -347,31 +513,36 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle reconfiguring the Radiance hub connection."""
+        """Handle reconfiguring the Radiance server connection."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            api_key = (user_input.get(CONF_API_KEY) or "").strip() or None
-            verify_ssl = bool(user_input.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL))
+            flat = _flatten_section_data(user_input, _SERVER_SECTION_MAP)
+            api_key = (flat.get(CONF_API_KEY) or "").strip() or None
+            skip_ssl_validation = bool(
+                flat.get(CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION)
+            )
             enable_fleet = bool(
-                user_input.get(
-                    CONF_ENABLE_FLEET_MONITORING, DEFAULT_ENABLE_FLEET_MONITORING
-                )
+                flat.get(CONF_ENABLE_FLEET_MONITORING, DEFAULT_ENABLE_FLEET_MONITORING)
             )
             errors, normalized_url = await self._async_validate_connection(
-                user_input[CONF_URL], api_key, verify_ssl
+                flat[CONF_URL], api_key, skip_ssl_validation
             )
             if not errors:
                 updated_data: dict[str, Any] = {
                     CONF_URL: normalized_url,
-                    CONF_VERIFY_SSL: verify_ssl,
+                    CONF_SKIP_SSL_VALIDATION: skip_ssl_validation,
                     CONF_ENABLE_FLEET_MONITORING: enable_fleet,
                 }
                 if api_key:
                     updated_data[CONF_API_KEY] = api_key
                 return self.async_update_reload_and_abort(entry, data=updated_data)
 
-        suggested = user_input if user_input is not None else dict(entry.data)
+        suggested = (
+            user_input
+            if user_input is not None
+            else _nest_section_data(entry.data, _SERVER_SECTION_MAP)
+        )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
@@ -437,7 +608,142 @@ class _BaseRadianceSubentryFlow(ConfigSubentryFlow):
         )
 
 
-class RadianceConversationSubentryFlow(_BaseRadianceSubentryFlow):
+class _BaseLLMSubentryFlow(_BaseRadianceSubentryFlow):
+    """Shared LLM schema builders and cleanup for Conversation and AI Task flows."""
+
+    def _get_llm_api_options(self) -> list[SelectOptionDict]:
+        """Return registered LLM APIs, tagging admin-only providers."""
+        return [
+            SelectOptionDict(
+                label=f"{api.name} (Admin)" if api.requires_admin else api.name,
+                value=api.id,
+            )
+            for api in llm.async_get_apis(self.hass)
+        ]
+
+    def _filter_valid_llm_apis(self, selected: Any) -> list[str]:
+        """Filter saved LLM API IDs against currently registered providers."""
+        if not selected:
+            return []
+        raw = [selected] if isinstance(selected, str) else list(selected)
+        valid_ids = {api.id for api in llm.async_get_apis(self.hass)}
+        return [api_id for api_id in raw if api_id in valid_ids]
+
+    def _llm_api_selector(self) -> SelectSelector:
+        """Return compact multi-select dropdown for LLM tool providers."""
+        return SelectSelector(
+            SelectSelectorConfig(
+                options=self._get_llm_api_options(),
+                multiple=True,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
+
+    @staticmethod
+    def _build_model_settings_section(*, include_max_history: bool) -> section:
+        """Build the collapsed sampling and token limit settings section."""
+        fields: dict[Any, Any] = {
+            probatio.Optional(CONF_TEMPERATURE): NumberSelector(
+                NumberSelectorConfig(
+                    min=0.0, max=2.0, step=0.05, mode=NumberSelectorMode.BOX
+                )
+            ),
+            probatio.Optional(CONF_TOP_P): NumberSelector(
+                NumberSelectorConfig(
+                    min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX
+                )
+            ),
+            probatio.Optional(CONF_MAX_TOKENS): NumberSelector(
+                NumberSelectorConfig(
+                    min=0, max=65536, step=1, mode=NumberSelectorMode.BOX
+                )
+            ),
+        }
+        if include_max_history:
+            fields[probatio.Optional(CONF_MAX_HISTORY, default=DEFAULT_MAX_HISTORY)] = (
+                NumberSelector(
+                    NumberSelectorConfig(
+                        min=0, max=200, step=1, mode=NumberSelectorMode.BOX
+                    )
+                )
+            )
+        return section(probatio.Schema(fields), options=SectionConfig(collapsed=True))
+
+    @staticmethod
+    def _build_reasoning_settings_section(
+        reasoning_efforts: list[str] | None = None,
+    ) -> section:
+        """Build the collapsed thinking and reasoning settings section."""
+        return section(
+            probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_THINKING_MODE, default=THINKING_MODE_DEFAULT
+                    ): _thinking_mode_selector(),
+                    data_entry_flow.Optional(
+                        CONF_REASONING_EFFORT,
+                        visible={
+                            "field": CONF_THINKING_MODE,
+                            "value": THINKING_MODE_EFFORT,
+                        },
+                    ): _reasoning_effort_selector(reasoning_efforts),
+                    data_entry_flow.Optional(
+                        CONF_REASONING_MAX_TOKENS,
+                        visible={
+                            "field": CONF_THINKING_MODE,
+                            "operator": ConditionOperator.NOT_EQ,
+                            "value": THINKING_MODE_OFF,
+                        },
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=0, max=32768, step=1, mode=NumberSelectorMode.BOX
+                        )
+                    ),
+                }
+            ),
+            options=SectionConfig(collapsed=True),
+        )
+
+    @staticmethod
+    def _build_advanced_settings_section(
+        *,
+        include_session_id: bool,
+        include_parallel_tools: bool,
+    ) -> section:
+        """Build the collapsed tools, caching, and session settings section."""
+        fields: dict[Any, Any] = {}
+        if include_parallel_tools:
+            fields[
+                probatio.Required(
+                    CONF_PARALLEL_TOOL_CALLS, default=DEFAULT_PARALLEL_TOOL_CALLS
+                )
+            ] = BooleanSelector()
+        if include_session_id:
+            fields[
+                probatio.Required(CONF_SEND_SESSION_ID, default=DEFAULT_SEND_SESSION_ID)
+            ] = BooleanSelector()
+        fields[probatio.Required(CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE)] = (
+            _prewarm_mode_selector()
+        )
+        return section(probatio.Schema(fields), options=SectionConfig(collapsed=True))
+
+    @staticmethod
+    def _clean_llm_data(data: dict[str, Any]) -> None:
+        """Remove empty or zero-valued optional LLM settings before storing."""
+        if not data.get(CONF_LLM_HASS_API):
+            data.pop(CONF_LLM_HASS_API, None)
+        if data.get(CONF_MAX_TOKENS) in (None, 0):
+            data.pop(CONF_MAX_TOKENS, None)
+        if data.get(CONF_REASONING_MAX_TOKENS) in (None, 0):
+            data.pop(CONF_REASONING_MAX_TOKENS, None)
+        if (
+            isinstance(data.get(CONF_REASONING_EFFORT), str)
+            and not data[CONF_REASONING_EFFORT].strip()
+        ):
+            data.pop(CONF_REASONING_EFFORT, None)
+
+
+class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
     """Subentry flow for Radiance Conversation agents."""
 
     async def async_step_user(
@@ -463,22 +769,20 @@ class RadianceConversationSubentryFlow(_BaseRadianceSubentryFlow):
             return self.async_abort(reason="cannot_connect")
 
         if user_input is not None:
-            data = dict(user_input)
+            data = _flatten_section_data(user_input, _CONVERSATION_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
-            if not data.get(CONF_LLM_HASS_API):
-                data.pop(CONF_LLM_HASS_API, None)
-            if data.get(CONF_MAX_TOKENS) in (None, 0):
-                data.pop(CONF_MAX_TOKENS, None)
-            if data.get(CONF_REASONING_MAX_TOKENS) in (None, 0):
-                data.pop(CONF_REASONING_MAX_TOKENS, None)
+            self._clean_llm_data(data)
             return self._finish_subentry(title, data)
 
         current = self._current_data()
+        if CONF_LLM_HASS_API in current:
+            filtered = self._filter_valid_llm_apis(current[CONF_LLM_HASS_API])
+            if filtered:
+                current[CONF_LLM_HASS_API] = filtered
+            else:
+                current.pop(CONF_LLM_HASS_API, None)
+
         model_opts = _model_select_options(models, "chat")
-        hass_apis = [
-            SelectOptionDict(label=api.name, value=api.id)
-            for api in llm.async_get_apis(self.hass)
-        ]
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -503,85 +807,41 @@ class RadianceConversationSubentryFlow(_BaseRadianceSubentryFlow):
                         )
                     },
                 ): TemplateSelector(),
-                probatio.Optional(CONF_LLM_HASS_API): SelectSelector(
-                    SelectSelectorConfig(
-                        options=hass_apis,
-                        multiple=True,
-                        mode=SelectSelectorMode.LIST,
-                    )
-                ),
-                probatio.Optional(CONF_MAX_TOKENS): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0, max=65536, step=1, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(
-                    CONF_MAX_HISTORY, default=DEFAULT_MAX_HISTORY
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0, max=200, step=1, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_TEMPERATURE): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0.0, max=2.0, step=0.05, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_TOP_P): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX
-                    )
-                ),
+                probatio.Optional(CONF_LLM_HASS_API): self._llm_api_selector(),
                 probatio.Required(
-                    CONF_THINKING_MODE, default=THINKING_MODE_DEFAULT
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(
-                                value=THINKING_MODE_DEFAULT, label="Model default"
-                            ),
-                            SelectOptionDict(value=THINKING_MODE_OFF, label="Disabled"),
-                            SelectOptionDict(
-                                value=THINKING_MODE_EFFORT, label="Reasoning effort"
-                            ),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(CONF_REASONING_EFFORT): SelectSelector(
-                    SelectSelectorConfig(
-                        options=["none", "minimal", "low", "medium", "high"],
-                        custom_value=True,
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(CONF_REASONING_MAX_TOKENS): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0, max=32768, step=1, mode=NumberSelectorMode.BOX
-                    )
-                ),
+                    SECTION_MODEL_SETTINGS
+                ): self._build_model_settings_section(include_max_history=True),
                 probatio.Required(
-                    CONF_PARALLEL_TOOL_CALLS, default=DEFAULT_PARALLEL_TOOL_CALLS
-                ): BooleanSelector(),
+                    SECTION_REASONING_SETTINGS
+                ): self._build_reasoning_settings_section(),
                 probatio.Required(
-                    CONF_SEND_SESSION_ID, default=DEFAULT_SEND_SESSION_ID
-                ): BooleanSelector(),
-                probatio.Required(
-                    CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
-                ): _prewarm_mode_selector(),
+                    SECTION_ADVANCED_SETTINGS
+                ): self._build_advanced_settings_section(
+                    include_session_id=True,
+                    include_parallel_tools=True,
+                ),
             }
         )
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema), current
+                probatio.Schema(schema),
+                _nest_section_data(current, _CONVERSATION_SECTION_MAP),
             ),
         )
 
 
-class RadianceAITaskSubentryFlow(_BaseRadianceSubentryFlow):
-    """Subentry flow for Radiance AI Task (data & image generation)."""
+class RadianceAITaskSubentryFlow(_BaseLLMSubentryFlow):
+    """Two-step subentry flow for Radiance AI Task (data and/or image models)."""
+
+    def __init__(self) -> None:
+        """Initialize AI Task flow state."""
+        super().__init__()
+        self._models: list[ModelCard] = []
+        self._title: str | None = None
+        self._chat_model: str | None = None
+        self._image_model: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -593,123 +853,208 @@ class RadianceAITaskSubentryFlow(_BaseRadianceSubentryFlow):
     ) -> SubentryFlowResult:
         return await self.async_step_init(user_input)
 
+    @staticmethod
+    def _build_image_fields(*, fixed_steps: bool) -> dict[Any, Any]:
+        """Return image generation option fields tailored to model capabilities."""
+        fields: dict[Any, Any] = {
+            probatio.Optional(
+                CONF_IMAGE_SIZE, default=DEFAULT_IMAGE_SIZE
+            ): _image_size_selector(),
+        }
+        if not fixed_steps:
+            fields[probatio.Optional(CONF_IMAGE_STEPS)] = NumberSelector(
+                NumberSelectorConfig(
+                    min=0, max=150, step=1, mode=NumberSelectorMode.BOX
+                )
+            )
+        fields[probatio.Optional(CONF_IMAGE_GUIDANCE)] = NumberSelector(
+            NumberSelectorConfig(
+                min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX
+            )
+        )
+        return fields
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Configure a Radiance AI Task entity."""
+        """Step 1: select chat and/or image generation models."""
         if self._radiance_entry.state is not ConfigEntryState.LOADED:
             return self.async_abort(reason="entry_not_loaded")
 
-        try:
-            models = await self._async_get_models()
-        except RadianceError:
-            return self.async_abort(reason="cannot_connect")
+        if not self._models:
+            try:
+                self._models = await self._async_get_models()
+            except RadianceError:
+                return self.async_abort(reason="cannot_connect")
 
+        errors: dict[str, str] = {}
         if user_input is not None:
-            data = dict(user_input)
-            title = data.pop(CONF_NAME, None) if self._is_new else None
-            if not data.get(CONF_IMAGE_MODEL):
-                data.pop(CONF_IMAGE_MODEL, None)
-            if not data.get(CONF_LLM_HASS_API):
-                data.pop(CONF_LLM_HASS_API, None)
-            if data.get(CONF_MAX_TOKENS) in (None, 0):
-                data.pop(CONF_MAX_TOKENS, None)
-            if data.get(CONF_IMAGE_STEPS) in (None, 0):
-                data.pop(CONF_IMAGE_STEPS, None)
-            return self._finish_subentry(title, data)
+            raw_chat = user_input.get(CONF_CHAT_MODEL)
+            raw_image = user_input.get(CONF_IMAGE_MODEL)
+            chat_model = (
+                raw_chat.strip()
+                if isinstance(raw_chat, str) and raw_chat.strip()
+                else None
+            )
+            image_model = (
+                raw_image.strip()
+                if isinstance(raw_image, str) and raw_image.strip()
+                else None
+            )
+            if not chat_model and not image_model:
+                errors["base"] = "model_required"
+            else:
+                self._title = user_input.get(CONF_NAME) if self._is_new else None
+                self._chat_model = chat_model
+                self._image_model = image_model
+                return await self.async_step_options()
 
         current = self._current_data()
-        chat_opts = _model_select_options(models, "chat")
-        image_opts = _model_select_options(models, "image")
-        hass_apis = [
-            SelectOptionDict(label=api.name, value=api.id)
-            for api in llm.async_get_apis(self.hass)
-        ]
+        suggested = user_input if user_input is not None else current
+        chat_opts = _model_select_options(self._models, "chat")
+        image_opts = _model_select_options(self._models, "image")
 
         schema: dict[Any, Any] = {}
         if self._is_new:
             schema[probatio.Required(CONF_NAME, default=DEFAULT_AI_TASK_NAME)] = str
-
-        schema.update(
-            {
-                probatio.Required(CONF_CHAT_MODEL): SelectSelector(
-                    SelectSelectorConfig(
-                        options=chat_opts,
-                        custom_value=True,
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(CONF_IMAGE_MODEL): SelectSelector(
-                    SelectSelectorConfig(
-                        options=image_opts,
-                        custom_value=True,
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(
-                    CONF_IMAGE_SIZE, default=DEFAULT_IMAGE_SIZE
-                ): TextSelector(),
-                probatio.Optional(CONF_IMAGE_STEPS): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0, max=150, step=1, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_IMAGE_GUIDANCE): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_LLM_HASS_API): SelectSelector(
-                    SelectSelectorConfig(
-                        options=hass_apis,
-                        multiple=True,
-                        mode=SelectSelectorMode.LIST,
-                    )
-                ),
-                probatio.Optional(CONF_MAX_TOKENS): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0, max=65536, step=1, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_TEMPERATURE): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0.0, max=2.0, step=0.05, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Required(
-                    CONF_THINKING_MODE, default=THINKING_MODE_DEFAULT
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(
-                                value=THINKING_MODE_DEFAULT, label="Model default"
-                            ),
-                            SelectOptionDict(value=THINKING_MODE_OFF, label="Disabled"),
-                            SelectOptionDict(
-                                value=THINKING_MODE_EFFORT, label="Reasoning effort"
-                            ),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(CONF_REASONING_EFFORT): SelectSelector(
-                    SelectSelectorConfig(
-                        options=["none", "minimal", "low", "medium", "high"],
-                        custom_value=True,
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Required(
-                    CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
-                ): _prewarm_mode_selector(),
-            }
+        schema[probatio.Optional(CONF_CHAT_MODEL)] = SelectSelector(
+            SelectSelectorConfig(
+                options=chat_opts,
+                custom_value=True,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
+        schema[probatio.Optional(CONF_IMAGE_MODEL)] = SelectSelector(
+            SelectSelectorConfig(
+                options=image_opts,
+                custom_value=True,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
         )
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema), current
+                probatio.Schema(schema), suggested
             ),
+            errors=errors,
+            last_step=False,
+        )
+
+    async def async_step_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Step 2: configure only options applicable to the selected model(s)."""
+        models_by_id = {card.id: card for card in self._models}
+        chat_card = models_by_id.get(self._chat_model) if self._chat_model else None
+        image_card = models_by_id.get(self._image_model) if self._image_model else None
+
+        has_chat = self._chat_model is not None
+        has_image = self._image_model is not None or (
+            chat_card is not None and chat_card.capabilities.image_generation
+        )
+        supports_tools = has_chat and not (
+            chat_card is not None
+            and chat_card.capabilities.is_known
+            and not chat_card.capabilities.tools
+        )
+        supports_reasoning = has_chat and not (
+            chat_card is not None
+            and chat_card.capabilities.is_known
+            and not chat_card.capabilities.reasoning
+        )
+        img_card = image_card or (chat_card if has_image else None)
+        fixed_image_steps = (
+            img_card is not None
+            and img_card.capabilities.is_known
+            and img_card.capabilities.image_fixed_steps is not None
+        )
+
+        section_map: dict[str, tuple[str, ...]] = {}
+        schema: dict[Any, Any] = {}
+
+        if has_chat:
+            if supports_tools:
+                schema[probatio.Optional(CONF_LLM_HASS_API)] = self._llm_api_selector()
+
+            if has_image:
+                image_fields = self._build_image_fields(fixed_steps=fixed_image_steps)
+                section_map[SECTION_IMAGE_SETTINGS] = (
+                    CONF_IMAGE_SIZE,
+                    CONF_IMAGE_STEPS,
+                    CONF_IMAGE_GUIDANCE,
+                )
+                schema[probatio.Required(SECTION_IMAGE_SETTINGS)] = section(
+                    probatio.Schema(image_fields),
+                    options=SectionConfig(collapsed=True),
+                )
+
+            section_map[SECTION_MODEL_SETTINGS] = (
+                CONF_TEMPERATURE,
+                CONF_TOP_P,
+                CONF_MAX_TOKENS,
+            )
+            schema[probatio.Required(SECTION_MODEL_SETTINGS)] = (
+                self._build_model_settings_section(include_max_history=False)
+            )
+
+            if supports_reasoning:
+                section_map[SECTION_REASONING_SETTINGS] = (
+                    CONF_THINKING_MODE,
+                    CONF_REASONING_EFFORT,
+                    CONF_REASONING_MAX_TOKENS,
+                )
+                efforts = (
+                    chat_card.capabilities.reasoning_efforts if chat_card else None
+                )
+                schema[probatio.Required(SECTION_REASONING_SETTINGS)] = (
+                    self._build_reasoning_settings_section(reasoning_efforts=efforts)
+                )
+
+            section_map[SECTION_ADVANCED_SETTINGS] = (
+                CONF_PARALLEL_TOOL_CALLS,
+                CONF_PREWARM_MODE,
+            )
+            schema[probatio.Required(SECTION_ADVANCED_SETTINGS)] = (
+                self._build_advanced_settings_section(
+                    include_session_id=False,
+                    include_parallel_tools=supports_tools,
+                )
+            )
+        else:
+            schema.update(self._build_image_fields(fixed_steps=fixed_image_steps))
+
+        if user_input is not None:
+            data = _flatten_section_data(user_input, section_map)
+            if self._chat_model:
+                data[CONF_CHAT_MODEL] = self._chat_model
+            if self._image_model:
+                data[CONF_IMAGE_MODEL] = self._image_model
+            self._clean_llm_data(data)
+            if data.get(CONF_IMAGE_STEPS) in (None, 0):
+                data.pop(CONF_IMAGE_STEPS, None)
+            if (
+                isinstance(data.get(CONF_IMAGE_SIZE), str)
+                and not data[CONF_IMAGE_SIZE].strip()
+            ):
+                data.pop(CONF_IMAGE_SIZE, None)
+            return self._finish_subentry(self._title, data)
+
+        current = self._current_data()
+        if CONF_LLM_HASS_API in current:
+            filtered = self._filter_valid_llm_apis(current[CONF_LLM_HASS_API])
+            if filtered:
+                current[CONF_LLM_HASS_API] = filtered
+            else:
+                current.pop(CONF_LLM_HASS_API, None)
+
+        return self.async_show_form(
+            step_id="options",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema(schema),
+                _nest_section_data(current, section_map),
+            ),
+            last_step=True,
         )
 
 
@@ -778,6 +1123,32 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
     ) -> SubentryFlowResult:
         return await self.async_step_init(user_input)
 
+    async def _async_discover_voices(
+        self, models: list[ModelCard], current_model: str | None
+    ) -> list[str]:
+        """Collect known TTS voices without waking cold models."""
+        coordinator = self._radiance_entry.runtime_data.coordinator
+        voices: list[str] = []
+        seen: set[str] = set()
+
+        def _add(voice: str) -> None:
+            if voice and voice not in seen:
+                seen.add(voice)
+                voices.append(voice)
+
+        if current_model and coordinator.is_model_open(current_model):
+            discovered = await coordinator.async_get_voices(current_model)
+            for v in discovered.all_voices:
+                _add(v)
+
+        for card in models:
+            if not card.capabilities.is_tts:
+                continue
+            for v in card.capabilities.audio_voices:
+                _add(v)
+
+        return voices
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
@@ -791,7 +1162,7 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
             return self.async_abort(reason="cannot_connect")
 
         if user_input is not None:
-            data = dict(user_input)
+            data = _flatten_section_data(user_input, _TTS_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
             for opt_key in (CONF_VOICE, CONF_INSTRUCTIONS, CONF_LANGUAGE):
                 if isinstance(data.get(opt_key), str) and not data[opt_key].strip():
@@ -800,6 +1171,23 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
 
         current = self._current_data()
         tts_opts = _model_select_options(models, "tts")
+        current_model = current.get(CONF_MODEL)
+        voices = await self._async_discover_voices(
+            models, current_model if isinstance(current_model, str) else None
+        )
+        voice_selector: SelectSelector | TextSelector
+        if voices:
+            voice_selector = SelectSelector(
+                SelectSelectorConfig(
+                    options=voices,
+                    custom_value=True,
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            )
+        else:
+            voice_selector = TextSelector(
+                TextSelectorConfig(type=TextSelectorType.TEXT)
+            )
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -814,47 +1202,43 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
-                probatio.Optional(CONF_VOICE): TextSelector(),
-                probatio.Optional(CONF_INSTRUCTIONS): TextSelector(
-                    TextSelectorConfig(multiline=True)
-                ),
-                probatio.Required(
-                    CONF_STREAMING, default=DEFAULT_TTS_STREAMING
-                ): BooleanSelector(),
-                probatio.Required(
-                    CONF_SPLIT_GRANULARITY, default=DEFAULT_SPLIT_GRANULARITY
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(
-                                value=SPLIT_GRANULARITY_CLAUSE,
-                                label="Clause (lowest latency)",
+                probatio.Optional(CONF_VOICE): voice_selector,
+                probatio.Optional(CONF_INSTRUCTIONS): TemplateSelector(),
+                probatio.Required(SECTION_SPEECH_SETTINGS): section(
+                    probatio.Schema(
+                        {
+                            probatio.Required(
+                                CONF_STREAMING, default=DEFAULT_TTS_STREAMING
+                            ): BooleanSelector(),
+                            probatio.Required(
+                                CONF_SPLIT_GRANULARITY,
+                                default=DEFAULT_SPLIT_GRANULARITY,
+                            ): _split_granularity_selector(),
+                            probatio.Optional(
+                                CONF_TTS_SPEED, default=DEFAULT_TTS_SPEED
+                            ): NumberSelector(
+                                NumberSelectorConfig(
+                                    min=0.25,
+                                    max=4.0,
+                                    step=0.05,
+                                    mode=NumberSelectorMode.BOX,
+                                )
                             ),
-                            SelectOptionDict(
-                                value=SPLIT_GRANULARITY_SENTENCE, label="Sentence"
+                            probatio.Optional(CONF_LANGUAGE): TextSelector(
+                                TextSelectorConfig(type=TextSelectorType.TEXT)
                             ),
-                            SelectOptionDict(
-                                value=SPLIT_GRANULARITY_NONE, label="None (full text)"
-                            ),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
+                        }
+                    ),
+                    options=SectionConfig(collapsed=True),
                 ),
-                probatio.Optional(
-                    CONF_TTS_SPEED, default=DEFAULT_TTS_SPEED
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0.25, max=4.0, step=0.05, mode=NumberSelectorMode.BOX
-                    )
-                ),
-                probatio.Optional(CONF_LANGUAGE): TextSelector(),
             }
         )
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema), current
+                probatio.Schema(schema),
+                _nest_section_data(current, _TTS_SECTION_MAP),
             ),
         )
 
@@ -885,11 +1269,24 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
             return self.async_abort(reason="cannot_connect")
 
         if user_input is not None:
-            data = dict(user_input)
+            data = _flatten_section_data(user_input, _STT_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
-            for opt_key in (CONF_LANGUAGE, CONF_STT_PROMPT, CONF_STT_KEYWORDS):
+            for opt_key in (CONF_LANGUAGE, CONF_STT_PROMPT):
                 if isinstance(data.get(opt_key), str) and not data[opt_key].strip():
                     data.pop(opt_key, None)
+            raw_keywords = data.get(CONF_STT_KEYWORDS)
+            if isinstance(raw_keywords, list):
+                cleaned_kw = [
+                    cleaned
+                    for item in raw_keywords
+                    if isinstance(item, str) and (cleaned := item.strip())
+                ]
+                if cleaned_kw:
+                    data[CONF_STT_KEYWORDS] = cleaned_kw
+                else:
+                    data.pop(CONF_STT_KEYWORDS, None)
+            elif raw_keywords is not None:
+                data.pop(CONF_STT_KEYWORDS, None)
             return self._finish_subentry(title, data)
 
         current = self._current_data()
@@ -908,43 +1305,59 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
-                probatio.Required(
-                    CONF_STREAMING, default=DEFAULT_STT_STREAMING
-                ): BooleanSelector(),
-                probatio.Optional(CONF_LANGUAGE): TextSelector(),
-                probatio.Optional(CONF_STT_PROMPT): TextSelector(
-                    TextSelectorConfig(multiline=True)
+                probatio.Optional(CONF_LANGUAGE): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.TEXT)
                 ),
-                probatio.Optional(CONF_STT_KEYWORDS): TextSelector(),
-                probatio.Required(
-                    CONF_STT_PRESEED_EXPOSED_ENTITIES,
-                    default=DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
-                ): BooleanSelector(),
-                probatio.Required(
-                    CONF_STT_PRESEED_AREAS_FLOORS,
-                    default=DEFAULT_STT_PRESEED_AREAS_FLOORS,
-                ): BooleanSelector(),
-                probatio.Required(
-                    CONF_STT_PRESEED_PERSONS,
-                    default=DEFAULT_STT_PRESEED_PERSONS,
-                ): BooleanSelector(),
-                probatio.Required(
-                    CONF_STT_DELAY, default=DEFAULT_STT_DELAY
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=["minimal", "low", "medium", "high", "xhigh"],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
+                probatio.Required(SECTION_STREAMING_SETTINGS): section(
+                    probatio.Schema(
+                        {
+                            probatio.Required(
+                                CONF_STREAMING, default=DEFAULT_STT_STREAMING
+                            ): BooleanSelector(),
+                            data_entry_flow.Optional(
+                                CONF_STT_DELAY,
+                                default=DEFAULT_STT_DELAY,
+                                visible={"field": CONF_STREAMING, "value": True},
+                            ): _stt_delay_selector(),
+                            probatio.Required(
+                                CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
+                            ): _prewarm_mode_selector(),
+                        }
+                    ),
+                    options=SectionConfig(collapsed=True),
                 ),
-                probatio.Required(
-                    CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
-                ): _prewarm_mode_selector(),
+                probatio.Required(SECTION_RECOGNITION_CONTEXT): section(
+                    probatio.Schema(
+                        {
+                            probatio.Optional(CONF_STT_PROMPT): TemplateSelector(),
+                            probatio.Optional(CONF_STT_KEYWORDS): TextSelector(
+                                TextSelectorConfig(
+                                    multiple=True, type=TextSelectorType.TEXT
+                                )
+                            ),
+                            probatio.Required(
+                                CONF_STT_PRESEED_EXPOSED_ENTITIES,
+                                default=DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
+                            ): BooleanSelector(),
+                            probatio.Required(
+                                CONF_STT_PRESEED_AREAS_FLOORS,
+                                default=DEFAULT_STT_PRESEED_AREAS_FLOORS,
+                            ): BooleanSelector(),
+                            probatio.Required(
+                                CONF_STT_PRESEED_PERSONS,
+                                default=DEFAULT_STT_PRESEED_PERSONS,
+                            ): BooleanSelector(),
+                        }
+                    ),
+                    options=SectionConfig(collapsed=True),
+                ),
             }
         )
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema), current
+                probatio.Schema(schema),
+                _nest_section_data(current, _STT_SECTION_MAP),
             ),
         )

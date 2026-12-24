@@ -166,23 +166,29 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
     ) -> None:
         """Initialize the AI Task entity."""
         super().__init__(entry, subentry, model_key=CONF_CHAT_MODEL)
-        features = (
-            ai_task.AITaskEntityFeature.GENERATE_DATA
-            | ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
-        )
-        image_model = self._image_model_id
-        if image_model:
+        features = ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
+        if self._chat_model_id:
+            features |= ai_task.AITaskEntityFeature.GENERATE_DATA
+        if self._image_model_id:
             features |= ai_task.AITaskEntityFeature.GENERATE_IMAGE
         self._attr_supported_features = features
+
+    @property
+    def _chat_model_id(self) -> str | None:
+        configured = self.subentry.data.get(CONF_CHAT_MODEL)
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        return None
 
     @property
     def _image_model_id(self) -> str | None:
         configured = self.subentry.data.get(CONF_IMAGE_MODEL)
         if isinstance(configured, str) and configured.strip():
             return configured.strip()
-        card = self.entry.runtime_data.coordinator.get_model_card(self.model_id)
-        if card is not None and card.capabilities.image_generation:
-            return self.model_id
+        if chat_model := self._chat_model_id:
+            card = self.entry.runtime_data.coordinator.get_model_card(chat_model)
+            if card is not None and card.capabilities.image_generation:
+                return chat_model
         return None
 
     @override
@@ -190,8 +196,10 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
         self,
         *,
         device_id: str | None = None,
-    ) -> PrewarmPayload:
+    ) -> PrewarmPayload | None:
         """Render the system prompt and tools used by AI Task data generation."""
+        if not self._chat_model_id:
+            return None
         options = self.subentry.data
         warm_context = llm.LLMContext(
             platform=self.platform.domain,
@@ -217,6 +225,10 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
         chat_log: conversation.ChatLog,
     ) -> ai_task.GenDataTaskResult:
         """Handle an AI Task data generation request."""
+        if not self._chat_model_id:
+            raise HomeAssistantError(
+                "No chat model is configured on this Radiance AI Task entity"
+            )
         if not chat_log.llm_api and (
             configured_apis := self.subentry.data.get(CONF_LLM_HASS_API)
         ):

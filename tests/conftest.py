@@ -29,8 +29,8 @@ import pytest
 from custom_components.radiance.const import (
     CONF_API_KEY,
     CONF_ENABLE_FLEET_MONITORING,
+    CONF_SKIP_SSL_VALIDATION,
     CONF_URL,
-    CONF_VERIFY_SSL,
     DOMAIN,
 )
 
@@ -146,7 +146,7 @@ async def setup_radiance_entry(
     """Register and set up a Radiance config entry against the mock server."""
     data: dict[str, Any] = {
         CONF_URL: server.base_url,
-        CONF_VERIFY_SSL: True,
+        CONF_SKIP_SSL_VALIDATION: False,
         CONF_ENABLE_FLEET_MONITORING: enable_fleet_monitoring,
     }
     if api_key is not None:

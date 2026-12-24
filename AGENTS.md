@@ -7,7 +7,7 @@ Guidelines for AI agents working on `hass_radiance`.
 **Radiance for Home Assistant** (`hass_radiance`) is a multipurpose HACS custom component targeting **Home Assistant 2026.12+** (Python 3.14+) that connects directly to a [Radiance](https://codeberg.org/StillDeadcode/radiance) inference server (single-model or multi-model fleet).
 
 - **Domain**: `radiance`
-- **Architecture**: Single Hub `ConfigEntry` per Radiance server + `ConfigSubentry` instances for `conversation`, `ai_task` (data/image & decision evaluation), `tts`, and `stt`, plus read-only fleet/GPU/cache-warm monitoring (`sensor`, `binary_sensor`).
+- **Architecture**: Single Service `ConfigEntry` per Radiance server + `ConfigSubentry` instances for `conversation`, `ai_task` (data/image & decision evaluation), `tts`, and `stt`, plus read-only fleet/GPU/cache-warm monitoring (`sensor`, `binary_sensor`).
 - **Runtime dependencies**: Zero external PyPI packages (`manifest.json` `"requirements": []`). Built directly on Home Assistant's managed `aiohttp.ClientSession`, `probatio`, and `Pillow`.
 
 ---
@@ -16,22 +16,23 @@ Guidelines for AI agents working on `hass_radiance`.
 
 ```text
 custom_components/radiance/
-├── __init__.py          # Domain service (radiance.warm_cache), hub setup, RadianceRuntimeData
-├── manifest.json        # domain, dependencies (conversation), after_dependencies (assist_pipeline, intent)
-├── const.py             # Domain, config keys, defaults, subentry types, LOGGER
-├── config_flow.py       # Hub ConfigFlow (user/reauth/reconfigure) + 5 ConfigSubentryFlow classes
+├── __init__.py          # Domain service (radiance.warm_cache), server setup, RadianceRuntimeData
+├── manifest.json        # domain, integration_type (service), dependencies (conversation), after_dependencies
+├── const.py             # Domain, config keys, section keys, defaults, subentry types, LOGGER
+├── config_flow.py       # Server ConfigFlow (user/reauth/reconfigure) + 5 ConfigSubentryFlow classes
 ├── coordinator.py       # DataUpdateCoordinator polling /health, /v1/models, optional /admin/fleet
 ├── diagnostics.py       # Redacted entry, subentry, model, and fleet diagnostics
 ├── entity.py            # RadianceBaseLLMEntity (ChatLog <-> /v1/chat/completions SSE & tool loop)
 ├── conversation.py      # Streaming ConversationEntity + opt-in prefix-cache pre-warming
 ├── ai_task.py           # RadianceAITaskEntity (data/JSON/image) & RadianceEvaluationEntity (/v1/systemone)
-├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity
-├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT entity
-├── binary_sensor.py     # Hub server_health + per-conversation diagnostic cache_warmed binary sensor
-├── sensor.py            # Hub, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
+├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity (Jinja instructions)
+├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT entity (Jinja prompt + keyword lists)
+├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
+├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
 ├── services.yaml        # radiance.warm_cache service schema
 ├── strings.json         # Source UI translations (must stay identical to translations/en.json)
 ├── translations/en.json # English UI translations (keep in sync with strings.json)
+├── brand/               # Local HA brand icons (icon.png, icon@2x.png, dark_icon.png, dark_icon@2x.png)
 └── client/              # Pure async aiohttp Radiance client (NO homeassistant.* imports!)
     ├── __init__.py
     ├── client.py        # HTTP/JSON, SSE chat, warm_cache, multipart images/STT, WS TTS & realtime STT
@@ -63,7 +64,10 @@ This repository uses `uv` and `tox` (`tox-uv`) with **Python 3.14+**.
 uv sync --group dev
 
 # Run the full CI check suite (pytest, ruff check, ruff format --check, mypy)
-uv run tox
+make test          # runs `uv run tox`
+
+# Run tox plus local Home Assistant hassfest validation (via podman or docker)
+make full-test     # runs `make test` + `make hassfest`
 
 # Or run checks individually
 uv run pytest
@@ -72,8 +76,7 @@ uv run ruff format --check custom_components tests scripts
 uv run mypy custom_components
 
 # Auto-format and fix lint issues
-uv run ruff format custom_components tests scripts
-uv run ruff check --fix custom_components tests scripts
+make format        # runs ruff format + ruff check --fix
 ```
 
 ### Live Smoke Test
@@ -117,6 +120,22 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
 - **Platform concurrency**: Set `PARALLEL_UPDATES = 0` on entity platforms.
 - **Translations**: `custom_components/radiance/strings.json` and `custom_components/radiance/translations/en.json` MUST be kept identical whenever UI labels, config fields, errors, abort reasons, or entity translation keys change.
 - **Secrets**: Mark API key fields with `probatio.Secret(CONF_API_KEY)` in `config_flow.py` and keep `CONF_API_KEY` in `TO_REDACT` in `diagnostics.py`.
+
+### Config Flow & UI Conventions
+
+- **Service / Server framing**: Keep `manifest.json` `"integration_type": "service"` and refer to the Radiance server as **"Server"** (not "Hub") in all user-facing UI strings. Use the inverted `CONF_SKIP_SSL_VALIDATION` toggle (`default=False`) inside the collapsed `advanced_settings` section alongside `CONF_ENABLE_FLEET_MONITORING` (`default=True`).
+- **In-line help text (`data_description`)**: Every config and subentry form field MUST have a concise `data_description` explaining its purpose and default behavior, and field labels MUST stay clean (no parenthetical hints like `"(optional)"` or `"(0 = default)"`). Every KV-cached Jinja prompt (`conversation.prompt`, `stt.prompt`) MUST warn in `data_description` that rapidly changing dynamic template values cause KV-cache misses.
+- **Consistent selectors**:
+  - Use `TemplateSelector()` for all Jinja-rendered prompt/instruction fields (`conversation.prompt`, `tts.instructions`, `stt.prompt`). For `tts.instructions`, include `CONF_INSTRUCTIONS` in `SUPPORTED_OPTIONS` and render it into `default_options` so dynamic template output participates in HA's TTS cache key and allows per-call overrides.
+  - Use `SelectSelector` with `multiple=True` and `mode=SelectSelectorMode.DROPDOWN` for `CONF_LLM_HASS_API`, tagging admin-only APIs with `f"{api.name} (Admin)" if api.requires_admin else api.name`, pruning stale API IDs on reconfigure, and clarifying in `data_description` that **Home Assistant (Admin)** only works for administrators (not voice assistant devices).
+  - Use `TextSelector(TextSelectorConfig(multiple=True, type=TextSelectorType.TEXT))` for multi-item lists (`CONF_STT_KEYWORDS`, stored as `list[str]`).
+  - Use `NumberSelectorMode.BOX` for numeric inputs so optional fields remain cleanly blankable.
+  - Use `translation_key` with top-level `"selector"` entries in `strings.json` / `translations/en.json` for all fixed enum dropdowns (never hardcode English labels or expose raw lowercase slugs like `"xhigh"`).
+- **Progressive disclosure & flat storage**: Keep primary fields (2–4) at the top of each form and group secondary options into collapsed `data_entry_flow.section(..., options=SectionConfig(collapsed=True))` blocks. Flatten sections back to flat `entry.data` / `subentry.data` on submit via `_flatten_section_data` and re-nest on reconfigure via `_nest_section_data` so runtime entities stay decoupled from UI layout.
+- **Conditional visibility (`FieldCondition`)**: Use `data_entry_flow.Optional(..., visible=...)` for dependent fields (`reasoning_effort`, `reasoning_max_tokens`, `stt.delay`). Because HA evaluates `visible` conditions within the same nesting level only, always keep controlling and dependent fields as siblings in the same schema or section.
+- **Deduplicated LLM flows & capability-aware AI Task**: Keep shared Conversation / AI Task schema builders and cleanup helpers on `_BaseLLMSubentryFlow`. Keep AI Task as a 2-step flow (`init` model selection → `options`) so Step 2 only exposes options applicable to the selected model(s) (no image fields for text-only models, no chat/tool/reasoning/prewarm fields for image-only models, no `image_steps` for fixed-step image models).
+- **`hassfest` translation constraints**: Every key in `data_description` MUST exist in `data` at the same step or section level; never include raw URLs (`http://...`, `https://...`), HTML tags, or `[%key:...%]` references in translation strings (Markdown `**bold**` is valid); keep `strings.json` and `translations/en.json` byte-for-byte identical.
+- **Local brand icons**: Keep `custom_components/radiance/brand/` (`icon.png`, `icon@2x.png`, `dark_icon.png`, `dark_icon@2x.png`) derived from Radiance's official mark in light/dark `--primary` blue.
 
 ### Radiance Server & Protocol Quirks
 

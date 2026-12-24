@@ -6,11 +6,13 @@ from typing import TYPE_CHECKING, override
 
 from homeassistant.components import conversation, stt
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import (
     area_registry as ar,
     entity_registry as er,
     floor_registry as fr,
     intent,
+    template,
 )
 
 from .client import RadianceError, pcm_to_wav
@@ -188,7 +190,18 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
 
     def _resolve_prompt(self) -> str | None:
         raw = self.subentry.data.get(CONF_STT_PROMPT)
-        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            rendered = template.Template(raw, self.hass).async_render(
+                parse_result=False
+            )
+        except TemplateError as err:
+            raise HomeAssistantError(
+                f"Error rendering Radiance STT prompt template: {err}"
+            ) from err
+        text = str(rendered).strip()
+        return text or None
 
     def _resolve_keywords(self) -> list[str] | None:
         seen: set[str] = set()
@@ -204,9 +217,10 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 keywords.append(cleaned)
 
         raw = self.subentry.data.get(CONF_STT_KEYWORDS)
-        if isinstance(raw, str) and raw.strip():
-            for part in raw.split(","):
-                _add(part)
+        if isinstance(raw, list):
+            for part in raw:
+                if isinstance(part, str):
+                    _add(part)
 
         preseed_persons = bool(
             self.subentry.data.get(
@@ -340,7 +354,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                         event.text,
                         stt.SpeechResultState.SUCCESS,
                     )
-        except RadianceError as err:
+        except (RadianceError, HomeAssistantError) as err:
             LOGGER.error("Radiance realtime STT error for %s: %s", self.model_id, err)
             yield stt.SpeechResult(None, stt.SpeechResultState.ERROR)
             return
@@ -385,7 +399,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 language=self._resolve_language(metadata),
                 prompt=self._resolve_batch_prompt(),
             )
-        except RadianceError as err:
+        except (RadianceError, HomeAssistantError) as err:
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)
             return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
 

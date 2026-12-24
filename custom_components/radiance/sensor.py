@@ -40,7 +40,7 @@ async def async_setup_entry(
     entry: RadianceConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up Radiance hub, GPU, and per-model state sensors."""
+    """Set up Radiance server, GPU, and per-model state sensors."""
     coordinator = entry.runtime_data.coordinator
     entities: list[SensorEntity] = [
         RadianceLoadedModelsSensor(coordinator, entry),
@@ -79,8 +79,8 @@ def _build_gpu_sensors(
     return sensors
 
 
-class _RadianceHubSensor(CoordinatorEntity[RadianceCoordinator], SensorEntity):
-    """Base sensor attached to the Radiance hub device."""
+class _RadianceServerSensor(CoordinatorEntity[RadianceCoordinator], SensorEntity):
+    """Base sensor attached to the Radiance server device."""
 
     _attr_has_entity_name = True
 
@@ -97,7 +97,7 @@ class _RadianceHubSensor(CoordinatorEntity[RadianceCoordinator], SensorEntity):
         )
 
 
-class RadianceLoadedModelsSensor(_RadianceHubSensor):
+class RadianceLoadedModelsSensor(_RadianceServerSensor):
     """Number of currently open/loaded models on the Radiance server."""
 
     _attr_translation_key = "loaded_models"
@@ -134,7 +134,7 @@ class RadianceLoadedModelsSensor(_RadianceHubSensor):
         return {"models_by_state": by_state}
 
 
-class RadianceInFlightSensor(_RadianceHubSensor):
+class RadianceInFlightSensor(_RadianceServerSensor):
     """Total requests currently in flight on Radiance."""
 
     _attr_translation_key = "requests_in_flight"
@@ -153,7 +153,7 @@ class RadianceInFlightSensor(_RadianceHubSensor):
         return self.coordinator.data.health.in_flight
 
 
-class RadianceUptimeSensor(_RadianceHubSensor):
+class RadianceUptimeSensor(_RadianceServerSensor):
     """Radiance server uptime in seconds."""
 
     _attr_translation_key = "uptime"
@@ -174,7 +174,7 @@ class RadianceUptimeSensor(_RadianceHubSensor):
         return round(self.coordinator.data.fleet.uptime_s, 1)
 
 
-class RadianceModelStateSensor(_RadianceHubSensor):
+class RadianceModelStateSensor(_RadianceServerSensor):
     """State sensor for a configured model (cold, loading, open, parked, failed)."""
 
     def __init__(
@@ -257,7 +257,7 @@ class _RadianceGpuSensor(CoordinatorEntity[RadianceCoordinator], SensorEntity):
             name=f"GPU {card_index}: {card_name}" if card_name else f"GPU {card_index}",
             manufacturer="AMD",
             model=card_name or f"GPU {card_index}",
-            via_device_id=entry.runtime_data.hub_device_id,
+            via_device_id=entry.runtime_data.server_device_id,
         )
 
     def _card(self) -> FleetCard | None:

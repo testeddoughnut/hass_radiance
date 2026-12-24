@@ -1,12 +1,21 @@
-"""Tests for Radiance hub config flow and subentry flows."""
+"""Tests for Radiance server config flow and subentry flows."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
-from homeassistant.const import CONF_NAME
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
+from homeassistant.data_entry_flow import FlowResultType, section
+from homeassistant.helpers import llm
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorMode,
+    TemplateSelector,
+    TextSelector,
+)
 
 from custom_components.radiance.client import ModelCard
 from custom_components.radiance.config_flow import _model_select_options
@@ -14,22 +23,49 @@ from custom_components.radiance.const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
     CONF_ENABLE_FLEET_MONITORING,
+    CONF_IMAGE_GUIDANCE,
     CONF_IMAGE_MODEL,
+    CONF_IMAGE_SIZE,
+    CONF_IMAGE_STEPS,
+    CONF_INSTRUCTIONS,
+    CONF_LANGUAGE,
     CONF_MODEL,
+    CONF_PARALLEL_TOOL_CALLS,
     CONF_PREWARM_MODE,
+    CONF_REASONING_EFFORT,
+    CONF_REASONING_MAX_TOKENS,
+    CONF_SEND_SESSION_ID,
+    CONF_SKIP_SSL_VALIDATION,
+    CONF_SPLIT_GRANULARITY,
     CONF_STREAMING,
+    CONF_STT_DELAY,
+    CONF_STT_KEYWORDS,
     CONF_STT_PRESEED_AREAS_FLOORS,
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
     CONF_STT_PRESEED_PERSONS,
+    CONF_STT_PROMPT,
+    CONF_THINKING_MODE,
     CONF_URL,
-    CONF_VERIFY_SSL,
+    CONF_VOICE,
     DOMAIN,
+    PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
+    SECTION_ADVANCED_SETTINGS,
+    SECTION_IMAGE_SETTINGS,
+    SECTION_MODEL_SETTINGS,
+    SECTION_REASONING_SETTINGS,
+    SECTION_RECOGNITION_CONTEXT,
+    SECTION_SPEECH_SETTINGS,
+    SECTION_STREAMING_SETTINGS,
+    SPLIT_GRANULARITY_CLAUSE,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
     SUBENTRY_STT,
     SUBENTRY_TTS,
+    THINKING_MODE_DEFAULT,
+    THINKING_MODE_EFFORT,
+    THINKING_MODE_OFF,
 )
 
 from .conftest import setup_radiance_entry
@@ -37,6 +73,18 @@ from .mock_radiance import MockRadianceServer, default_models
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
+
+COMPONENT_DIR = (
+    Path(__file__).resolve().parent.parent / "custom_components" / "radiance"
+)
+
+
+def _schema_fields(data_schema: Any) -> dict[str, Any]:
+    """Return mapping of field/section key name -> validator from a probatio Schema."""
+    return {
+        (key.schema if hasattr(key, "schema") else key): val
+        for key, val in data_schema.schema.items()
+    }
 
 
 def test_model_select_options_prioritize_capabilities_and_include_cold() -> None:
@@ -62,7 +110,32 @@ def test_model_select_options_prioritize_capabilities_and_include_cold() -> None
     assert "cold-chat-model" in stt_opts
 
 
-async def test_hub_config_flow_success_and_errors(
+def test_strings_and_translations_in_sync_and_valid() -> None:
+    """strings.json and translations/en.json must stay identical and consistent."""
+    strings_text = (COMPONENT_DIR / "strings.json").read_text(encoding="utf-8")
+    en_text = (COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8")
+    assert strings_text == en_text
+
+    parsed = json.loads(strings_text)
+
+    def _check_step_container(container: dict[str, Any]) -> None:
+        for step in container.get("step", {}).values():
+            data = step.get("data", {})
+            for key in step.get("data_description", {}):
+                assert key in data, f"data_description key {key!r} missing from data"
+            for sec_name, sec in step.get("sections", {}).items():
+                sec_data = sec.get("data", {})
+                for key in sec.get("data_description", {}):
+                    assert key in sec_data, (
+                        f"section {sec_name!r} data_description key {key!r} missing from data"
+                    )
+
+    _check_step_container(parsed["config"])
+    for sub in parsed["config_subentries"].values():
+        _check_step_container(sub)
+
+
+async def test_server_config_flow_success_reconfigure_and_errors(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
     result = await hass.config_entries.flow.async_init(
@@ -70,14 +143,20 @@ async def test_hub_config_flow_success_and_errors(
     )
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "user"
+    fields = _schema_fields(result["data_schema"])
+    assert SECTION_ADVANCED_SETTINGS in fields
+    assert isinstance(fields[SECTION_ADVANCED_SETTINGS], section)
+    assert fields[SECTION_ADVANCED_SETTINGS].options["collapsed"] is True
 
     # Invalid URL
     bad_url = await hass.config_entries.flow.async_configure(
         result["flow_id"],
         {
             CONF_URL: "not-a-url",
-            CONF_VERIFY_SSL: True,
-            CONF_ENABLE_FLEET_MONITORING: True,
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_SKIP_SSL_VALIDATION: False,
+                CONF_ENABLE_FLEET_MONITORING: True,
+            },
         },
     )
     assert bad_url["type"] is FlowResultType.FORM
@@ -89,26 +168,60 @@ async def test_hub_config_flow_success_and_errors(
         {
             CONF_URL: mock_radiance.base_url,
             CONF_API_KEY: "wrong-key",
-            CONF_VERIFY_SSL: True,
-            CONF_ENABLE_FLEET_MONITORING: True,
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_SKIP_SSL_VALIDATION: False,
+                CONF_ENABLE_FLEET_MONITORING: True,
+            },
         },
     )
     assert bad_auth["type"] is FlowResultType.FORM
     assert bad_auth["errors"]["base"] == "invalid_auth"
 
-    # Success (also strips trailing /v1/)
+    # Success (strips trailing /v1/ and flattens advanced_settings into entry.data)
     ok = await hass.config_entries.flow.async_configure(
         result["flow_id"],
         {
             CONF_URL: f"{mock_radiance.base_url}/v1/",
             CONF_API_KEY: "test-key",
-            CONF_VERIFY_SSL: True,
-            CONF_ENABLE_FLEET_MONITORING: True,
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_SKIP_SSL_VALIDATION: True,
+                CONF_ENABLE_FLEET_MONITORING: False,
+            },
         },
     )
     assert ok["type"] is FlowResultType.CREATE_ENTRY
     assert ok["data"][CONF_URL] == mock_radiance.base_url
     assert ok["data"][CONF_API_KEY] == "test-key"
+    assert ok["data"][CONF_SKIP_SSL_VALIDATION] is True
+    assert ok["data"][CONF_ENABLE_FLEET_MONITORING] is False
+    assert SECTION_ADVANCED_SETTINGS not in ok["data"]
+
+    # Reconfigure preserves flat storage and nests suggested values
+    entry = ok["result"]
+    reconf = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    assert reconf["type"] is FlowResultType.FORM
+    assert reconf["step_id"] == "reconfigure"
+    reconf_ok = await hass.config_entries.flow.async_configure(
+        reconf["flow_id"],
+        {
+            CONF_URL: mock_radiance.base_url,
+            CONF_API_KEY: "test-key",
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_SKIP_SSL_VALIDATION: False,
+                CONF_ENABLE_FLEET_MONITORING: True,
+            },
+        },
+    )
+    assert reconf_ok["type"] is FlowResultType.ABORT
+    assert reconf_ok["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_SKIP_SSL_VALIDATION] is False
+    assert entry.data[CONF_ENABLE_FLEET_MONITORING] is True
 
 
 async def test_subentry_flows_all_five_types(
@@ -116,43 +229,93 @@ async def test_subentry_flows_all_five_types(
 ) -> None:
     entry = await setup_radiance_entry(hass, mock_radiance)
 
-    # Conversation subentry
+    # Conversation subentry (collapsed sections -> flat stored data)
     conv_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_CONVERSATION),
         context={"source": config_entries.SOURCE_USER},
     )
     assert conv_flow["type"] is FlowResultType.FORM
+    conv_fields = _schema_fields(conv_flow["data_schema"])
+    assert isinstance(conv_fields[CONF_PROMPT], TemplateSelector)
+    assert isinstance(conv_fields[CONF_LLM_HASS_API], SelectSelector)
+    assert conv_fields[CONF_LLM_HASS_API].config["mode"] == SelectSelectorMode.DROPDOWN
+
     conv_res = await hass.config_entries.subentries.async_configure(
         conv_flow["flow_id"],
         {
             CONF_NAME: "Voice Assistant",
             CONF_MODEL: "qwen4-35b",
-            CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            SECTION_MODEL_SETTINGS: {},
+            SECTION_REASONING_SETTINGS: {
+                CONF_THINKING_MODE: THINKING_MODE_EFFORT,
+                CONF_REASONING_EFFORT: "low",
+                CONF_REASONING_MAX_TOKENS: 512,
+            },
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_PARALLEL_TOOL_CALLS: True,
+                CONF_SEND_SESSION_ID: True,
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
         },
     )
     assert conv_res["type"] is FlowResultType.CREATE_ENTRY
     assert conv_res["title"] == "Voice Assistant"
     assert conv_res["data"][CONF_MODEL] == "qwen4-35b"
+    assert conv_res["data"][CONF_REASONING_EFFORT] == "low"
+    assert conv_res["data"][CONF_REASONING_MAX_TOKENS] == 512
     assert conv_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
+    assert SECTION_REASONING_SETTINGS not in conv_res["data"]
     await hass.async_block_till_done()
 
-    # AI Task Data subentry
+    # AI Task Data subentry (2-step: init -> options, combined text + image)
     task_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_AI_TASK_DATA),
         context={"source": config_entries.SOURCE_USER},
     )
     assert task_flow["type"] is FlowResultType.FORM
-    task_res = await hass.config_entries.subentries.async_configure(
+    assert task_flow["step_id"] == "init"
+
+    # Reject empty model selection
+    task_err = await hass.config_entries.subentries.async_configure(
+        task_flow["flow_id"],
+        {CONF_NAME: "Home AI Task"},
+    )
+    assert task_err["type"] is FlowResultType.FORM
+    assert task_err["errors"]["base"] == "model_required"
+
+    # Select both chat + image model -> advances to options step
+    task_opts = await hass.config_entries.subentries.async_configure(
         task_flow["flow_id"],
         {
             CONF_NAME: "Home AI Task",
             CONF_CHAT_MODEL: "qwen4-35b",
             CONF_IMAGE_MODEL: "qwen-image",
-            CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+        },
+    )
+    assert task_opts["type"] is FlowResultType.FORM
+    assert task_opts["step_id"] == "options"
+    opt_fields = _schema_fields(task_opts["data_schema"])
+    assert SECTION_IMAGE_SETTINGS in opt_fields
+    assert SECTION_MODEL_SETTINGS in opt_fields
+    assert SECTION_REASONING_SETTINGS in opt_fields
+    assert SECTION_ADVANCED_SETTINGS in opt_fields
+
+    task_res = await hass.config_entries.subentries.async_configure(
+        task_opts["flow_id"],
+        {
+            SECTION_IMAGE_SETTINGS: {CONF_IMAGE_SIZE: "1024x1024"},
+            SECTION_MODEL_SETTINGS: {},
+            SECTION_REASONING_SETTINGS: {CONF_THINKING_MODE: THINKING_MODE_DEFAULT},
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_PARALLEL_TOOL_CALLS: True,
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
         },
     )
     assert task_res["type"] is FlowResultType.CREATE_ENTRY
+    assert task_res["data"][CONF_CHAT_MODEL] == "qwen4-35b"
     assert task_res["data"][CONF_IMAGE_MODEL] == "qwen-image"
+    assert task_res["data"][CONF_IMAGE_SIZE] == "1024x1024"
     assert task_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
 
@@ -169,40 +332,280 @@ async def test_subentry_flows_all_five_types(
     assert eval_res["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
 
-    # TTS subentry
+    # TTS subentry (TemplateSelector on instructions + discovered voice dropdown)
     tts_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_TTS),
         context={"source": config_entries.SOURCE_USER},
     )
     assert tts_flow["type"] is FlowResultType.FORM
+    tts_fields = _schema_fields(tts_flow["data_schema"])
+    assert isinstance(tts_fields[CONF_INSTRUCTIONS], TemplateSelector)
+    assert isinstance(tts_fields[CONF_VOICE], SelectSelector)
+    assert "US_Emma" in tts_fields[CONF_VOICE].config["options"]
+    assert tts_fields[CONF_VOICE].config["custom_value"] is True
+
     tts_res = await hass.config_entries.subentries.async_configure(
         tts_flow["flow_id"],
-        {CONF_NAME: "Ming TTS", CONF_MODEL: "ming3-tts", CONF_STREAMING: True},
+        {
+            CONF_NAME: "Ming TTS",
+            CONF_MODEL: "ming3-tts",
+            CONF_VOICE: "US_Emma",
+            CONF_INSTRUCTIONS: "Speak warmly.",
+            SECTION_SPEECH_SETTINGS: {
+                CONF_STREAMING: True,
+                CONF_SPLIT_GRANULARITY: SPLIT_GRANULARITY_CLAUSE,
+            },
+        },
     )
     assert tts_res["type"] is FlowResultType.CREATE_ENTRY
+    assert tts_res["data"][CONF_VOICE] == "US_Emma"
+    assert tts_res["data"][CONF_INSTRUCTIONS] == "Speak warmly."
+    assert tts_res["data"][CONF_STREAMING] is True
     await hass.async_block_till_done()
 
-    # STT subentry
+    # STT subentry (TemplateSelector on prompt + multi-value keywords list)
     stt_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={"source": config_entries.SOURCE_USER},
     )
     assert stt_flow["type"] is FlowResultType.FORM
+    stt_fields = _schema_fields(stt_flow["data_schema"])
+    ctx_fields = _schema_fields(stt_fields[SECTION_RECOGNITION_CONTEXT].schema)
+    assert isinstance(ctx_fields[CONF_STT_PROMPT], TemplateSelector)
+    assert isinstance(ctx_fields[CONF_STT_KEYWORDS], TextSelector)
+    assert ctx_fields[CONF_STT_KEYWORDS].config["multiple"] is True
+
     stt_res = await hass.config_entries.subentries.async_configure(
         stt_flow["flow_id"],
         {
             CONF_NAME: "Qwen ASR",
             CONF_MODEL: "qwen3-asr",
-            CONF_STREAMING: True,
-            CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
-            CONF_STT_PRESEED_AREAS_FLOORS: True,
-            CONF_STT_PRESEED_PERSONS: True,
-            CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            SECTION_STREAMING_SETTINGS: {
+                CONF_STREAMING: True,
+                CONF_STT_DELAY: "low",
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
+            SECTION_RECOGNITION_CONTEXT: {
+                CONF_STT_PROMPT: "Smart home",
+                CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
+                CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
+                CONF_STT_PRESEED_AREAS_FLOORS: True,
+                CONF_STT_PRESEED_PERSONS: True,
+            },
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
+    assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom"]
     assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] is True
     assert stt_res["data"][CONF_STT_PRESEED_AREAS_FLOORS] is True
     assert stt_res["data"][CONF_STT_PRESEED_PERSONS] is True
     assert stt_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
+
+
+async def test_ai_task_capability_aware_options(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """AI Task Step 2 exposes only fields applicable to the chosen model(s)."""
+    # Add a fixed-step image model to mock server
+    mock_radiance.models.append(
+        {
+            "id": "flux-schnell",
+            "object": "model",
+            "owned_by": "radiance",
+            "state": "resident",
+            "capabilities": {
+                "image_generation": True,
+                "image_fixed_steps": 4,
+            },
+        }
+    )
+    entry = await setup_radiance_entry(hass, mock_radiance)
+
+    # 1. Text-only chat model -> NO image generation section or fields
+    text_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_AI_TASK_DATA),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    text_opts = await hass.config_entries.subentries.async_configure(
+        text_flow["flow_id"],
+        {CONF_NAME: "Text Only", CONF_CHAT_MODEL: "qwen4-35b"},
+    )
+    assert text_opts["step_id"] == "options"
+    text_fields = _schema_fields(text_opts["data_schema"])
+    assert SECTION_IMAGE_SETTINGS not in text_fields
+    assert CONF_IMAGE_SIZE not in text_fields
+    assert SECTION_MODEL_SETTINGS in text_fields
+    assert SECTION_REASONING_SETTINGS in text_fields
+
+    # 2. Image-only model (non-fixed steps) -> ONLY image fields at top level
+    img_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_AI_TASK_DATA),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    img_opts = await hass.config_entries.subentries.async_configure(
+        img_flow["flow_id"],
+        {CONF_NAME: "Image Only", CONF_IMAGE_MODEL: "qwen-image"},
+    )
+    assert img_opts["step_id"] == "options"
+    img_fields = _schema_fields(img_opts["data_schema"])
+    assert set(img_fields) == {CONF_IMAGE_SIZE, CONF_IMAGE_STEPS, CONF_IMAGE_GUIDANCE}
+    assert SECTION_MODEL_SETTINGS not in img_fields
+    assert SECTION_REASONING_SETTINGS not in img_fields
+    assert CONF_LLM_HASS_API not in img_fields
+
+    img_res = await hass.config_entries.subentries.async_configure(
+        img_opts["flow_id"],
+        {CONF_IMAGE_SIZE: "768x768", CONF_IMAGE_STEPS: 20},
+    )
+    assert img_res["type"] is FlowResultType.CREATE_ENTRY
+    assert img_res["data"] == {
+        CONF_IMAGE_MODEL: "qwen-image",
+        CONF_IMAGE_SIZE: "768x768",
+        CONF_IMAGE_STEPS: 20,
+    }
+    await hass.async_block_till_done()
+
+    # 3. Fixed-step image model -> omits image_steps
+    fixed_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_AI_TASK_DATA),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    fixed_opts = await hass.config_entries.subentries.async_configure(
+        fixed_flow["flow_id"],
+        {CONF_NAME: "Flux Schnell", CONF_IMAGE_MODEL: "flux-schnell"},
+    )
+    fixed_fields = _schema_fields(fixed_opts["data_schema"])
+    assert CONF_IMAGE_STEPS not in fixed_fields
+    assert set(fixed_fields) == {CONF_IMAGE_SIZE, CONF_IMAGE_GUIDANCE}
+
+
+async def test_llm_api_admin_labels_and_stale_pruning(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Admin-only LLM APIs are tagged '(Admin)' and removed APIs are pruned."""
+    user_api = llm.StaticAPI(
+        hass=hass,
+        id="assist_custom",
+        name="Device control",
+        api_prompt="Normal tools",
+        tools=[],
+        requires_admin=False,
+    )
+    admin_api = llm.StaticAPI(
+        hass=hass,
+        id="ha_admin_custom",
+        name="Home Assistant",
+        api_prompt="Admin tools",
+        tools=[],
+        requires_admin=True,
+    )
+    unreg_user = llm.async_register_api(hass, user_api)
+    unreg_admin = llm.async_register_api(hass, admin_api)
+    try:
+        entry = await setup_radiance_entry(
+            hass,
+            mock_radiance,
+            subentries_data=[
+                config_entries.ConfigSubentryData(
+                    subentry_type=SUBENTRY_CONVERSATION,
+                    title="Existing Agent",
+                    unique_id=None,
+                    data={
+                        CONF_MODEL: "qwen4-35b",
+                        CONF_LLM_HASS_API: ["assist_custom", "removed_stale_api"],
+                    },
+                )
+            ],
+        )
+        subentry_id = next(iter(entry.subentries))
+
+        reconf = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, SUBENTRY_CONVERSATION),
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "subentry_id": subentry_id,
+            },
+        )
+        assert reconf["type"] is FlowResultType.FORM
+        fields = _schema_fields(reconf["data_schema"])
+        api_sel: SelectSelector = fields[CONF_LLM_HASS_API]
+        assert api_sel.config["mode"] == SelectSelectorMode.DROPDOWN
+        assert api_sel.config["multiple"] is True
+        labels = {opt["value"]: opt["label"] for opt in api_sel.config["options"]}
+        assert labels["assist_custom"] == "Device control"
+        assert labels["ha_admin_custom"] == "Home Assistant (Admin)"
+
+        # Stale API ID was stripped from suggested_value on reconfigure
+        llm_key = next(
+            k
+            for k in reconf["data_schema"].schema
+            if getattr(k, "schema", k) == CONF_LLM_HASS_API
+        )
+        assert llm_key.description == {"suggested_value": ["assist_custom"]}
+    finally:
+        unreg_admin()
+        unreg_user()
+
+
+async def test_field_visibility_strips_hidden_dependent_fields(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """HA 2026.12 visible conditions strip hidden reasoning and STT delay fields."""
+    entry = await setup_radiance_entry(hass, mock_radiance)
+
+    # Thinking disabled -> strips both reasoning_effort and reasoning_max_tokens
+    conv_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_CONVERSATION),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    conv_res = await hass.config_entries.subentries.async_configure(
+        conv_flow["flow_id"],
+        {
+            CONF_NAME: "No Thinking",
+            CONF_MODEL: "qwen4-35b",
+            SECTION_MODEL_SETTINGS: {},
+            SECTION_REASONING_SETTINGS: {
+                CONF_THINKING_MODE: THINKING_MODE_OFF,
+                CONF_REASONING_EFFORT: "high",
+                CONF_REASONING_MAX_TOKENS: 2048,
+            },
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_PARALLEL_TOOL_CALLS: True,
+                CONF_SEND_SESSION_ID: True,
+                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
+            },
+        },
+    )
+    assert conv_res["type"] is FlowResultType.CREATE_ENTRY
+    assert conv_res["data"][CONF_THINKING_MODE] == THINKING_MODE_OFF
+    assert CONF_REASONING_EFFORT not in conv_res["data"]
+    assert CONF_REASONING_MAX_TOKENS not in conv_res["data"]
+    await hass.async_block_till_done()
+
+    # STT streaming disabled -> strips stt.delay
+    stt_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    stt_res = await hass.config_entries.subentries.async_configure(
+        stt_flow["flow_id"],
+        {
+            CONF_NAME: "Batch STT",
+            CONF_MODEL: "qwen3-asr",
+            CONF_LANGUAGE: "en",
+            SECTION_STREAMING_SETTINGS: {
+                CONF_STREAMING: False,
+                CONF_STT_DELAY: "xhigh",
+                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
+            },
+            SECTION_RECOGNITION_CONTEXT: {
+                CONF_STT_PRESEED_EXPOSED_ENTITIES: False,
+                CONF_STT_PRESEED_AREAS_FLOORS: False,
+                CONF_STT_PRESEED_PERSONS: False,
+            },
+        },
+    )
+    assert stt_res["type"] is FlowResultType.CREATE_ENTRY
+    assert stt_res["data"][CONF_STREAMING] is False
+    assert CONF_STT_DELAY not in stt_res["data"]

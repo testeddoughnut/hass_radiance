@@ -114,3 +114,45 @@ async def test_tts_batch_mode(
     assert audio[:4] == b"RIFF"
     assert mock_radiance.speech_requests[0]["voice"] == "US_Emma"
     assert mock_radiance.speech_requests[0]["language"] == "en"
+
+
+async def test_tts_jinja_instructions_cache_options_and_override(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """TTS instructions support Jinja templates, default_options caching, and per-call overrides."""
+    hass.states.async_set("input_boolean.quiet_hours", "on")
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Adaptive Voice",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "US_Emma",
+                CONF_INSTRUCTIONS: (
+                    "{% if is_state('input_boolean.quiet_hours', 'on') %}"
+                    "Whisper softly.{% else %}Speak cheerfully.{% endif %}"
+                ),
+                CONF_STREAMING: False,
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = hass.data[TTS_DOMAIN].get_entity("tts.adaptive_voice")
+    assert entity is not None
+    assert CONF_INSTRUCTIONS in entity.supported_options
+    assert entity.default_options[CONF_INSTRUCTIONS] == "Whisper softly."
+
+    # Dynamic state change updates default_options (and thus HA's TTS cache key)
+    hass.states.async_set("input_boolean.quiet_hours", "off")
+    assert entity.default_options[CONF_INSTRUCTIONS] == "Speak cheerfully."
+
+    await entity.async_internal_get_tts_audio("Good morning", "en-US", {})
+    assert mock_radiance.speech_requests[0]["instructions"] == "Speak cheerfully."
+
+    # Per-call instructions override takes precedence over configured template
+    await entity.async_internal_get_tts_audio(
+        "Alert!", "en-US", {CONF_INSTRUCTIONS: "Speak urgently."}
+    )
+    assert mock_radiance.speech_requests[1]["instructions"] == "Speak urgently."
