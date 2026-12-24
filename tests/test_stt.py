@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from homeassistant.components import stt
+from homeassistant.components import conversation, stt
+from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.config_entries import ConfigSubentryData
+from homeassistant.helpers import (
+    area_registry as ar,
+    entity_registry as er,
+    floor_registry as fr,
+)
 
 from custom_components.radiance.const import (
     CONF_LANGUAGE,
@@ -13,6 +19,9 @@ from custom_components.radiance.const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_PRESEED_AREAS_FLOORS,
+    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     SUBENTRY_STT,
 )
@@ -119,3 +128,145 @@ async def test_stt_batch_fallback(
     # "auto" omits forced language field
     assert "language" not in mock_radiance.transcription_requests[0]
     assert mock_radiance.transcription_requests[0]["file"][1][:4] == b"RIFF"
+
+
+async def test_stt_dynamic_preseed_realtime_and_dedup(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Preseeded persons, areas/floors, and exposed entities merge dynamically."""
+    floor_reg = fr.async_get(hass)
+    floor_reg.async_create("Upstairs", aliases={"Second Floor"})
+
+    area_reg = ar.async_get(hass)
+    area_reg.async_create("Living Room", aliases={"Front Room"})
+
+    ent_reg = er.async_get(hass)
+    lamp_entry = ent_reg.async_get_or_create(
+        "light",
+        "test",
+        "lamp_1",
+        suggested_object_id="sconce",
+        original_name="Dining Sconce",
+    )
+    ent_reg.async_update_entity(
+        lamp_entry.entity_id,
+        aliases=[er.COMPUTED_NAME, "Table Lamp"],
+    )
+    hass.states.async_set(
+        lamp_entry.entity_id, "off", {"friendly_name": "Dining Sconce"}
+    )
+    async_expose_entity(hass, conversation.DOMAIN, lamp_entry.entity_id, True)
+
+    hidden_entry = ent_reg.async_get_or_create(
+        "sensor",
+        "test",
+        "hidden_1",
+        suggested_object_id="secret_metric",
+        original_name="Secret Metric",
+    )
+    hass.states.async_set(
+        hidden_entry.entity_id, "42", {"friendly_name": "Secret Metric"}
+    )
+    async_expose_entity(hass, conversation.DOMAIN, hidden_entry.entity_id, False)
+
+    # Person entity (does not need to be exposed to Assist)
+    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Seeded ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: "Keep custom prompt intact.",
+                CONF_STT_KEYWORDS: "living room, Radiance",
+                CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
+                CONF_STT_PRESEED_AREAS_FLOORS: True,
+                CONF_STT_PRESEED_PERSONS: True,
+                CONF_STT_DELAY: "low",
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.seeded_asr")
+    assert entity is not None
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    _ = [
+        item
+        async for item in entity.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+
+    tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert tr_cfg["prompt"] == "Keep custom prompt intact."
+    kws = tr_cfg["keywords"]
+    # Manual keywords first; case-insensitive dedup drops duplicate "Living Room"
+    assert kws[:2] == ["living room", "Radiance"]
+    assert "Living Room" not in kws
+    assert "Kathryn" in kws
+    assert "Upstairs" in kws
+    assert "Second Floor" in kws
+    assert "Front Room" in kws
+    assert "Dining Sconce" in kws
+    assert "Table Lamp" in kws
+    assert "Secret Metric" not in kws
+
+    # Dynamic update: adding a new person after setup appears on the next call
+    hass.states.async_set("person.siobhan", "home", {"friendly_name": "Siobhan"})
+    _ = [
+        item
+        async for item in entity.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+    tr_cfg_2 = mock_radiance.realtime_updates[1]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert "Siobhan" in tr_cfg_2["keywords"]
+
+
+async def test_stt_batch_merges_prompt_and_preseeded_keywords(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Batch HTTP STT appends keywords/preseeds after the custom prompt."""
+    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Batch Seeded ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: False,
+                CONF_STT_PROMPT: "Household voice commands",
+                CONF_STT_KEYWORDS: "Sonos",
+                CONF_STT_PRESEED_PERSONS: True,
+            },
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.batch_seeded_asr")
+    assert entity is not None
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x01\x00" * 800
+
+    result = await entity.internal_async_process_audio_stream(
+        _pcm_metadata(), mic_stream()
+    )
+    assert result.result is stt.SpeechResultState.SUCCESS
+    assert (
+        mock_radiance.transcription_requests[0]["prompt"]
+        == "Household voice commands\nSonos, Kathryn"
+    )

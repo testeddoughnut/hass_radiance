@@ -18,6 +18,9 @@ from custom_components.radiance.const import (
     CONF_MODEL,
     CONF_PREWARM_MODE,
     CONF_STREAMING,
+    CONF_STT_PRESEED_AREAS_FLOORS,
+    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_PERSONS,
     CONF_URL,
     CONF_VERIFY_SSL,
     DOMAIN,
@@ -185,7 +188,17 @@ async def test_subentry_flows_all_five_types(
     assert stt_flow["type"] is FlowResultType.FORM
     stt_res = await hass.config_entries.subentries.async_configure(
         stt_flow["flow_id"],
-        {CONF_NAME: "Qwen ASR", CONF_MODEL: "qwen3-asr", CONF_STREAMING: True},
+        {
+            CONF_NAME: "Qwen ASR",
+            CONF_MODEL: "qwen3-asr",
+            CONF_STREAMING: True,
+            CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
+            CONF_STT_PRESEED_AREAS_FLOORS: True,
+            CONF_STT_PRESEED_PERSONS: True,
+        },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
+    assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] is True
+    assert stt_res["data"][CONF_STT_PRESEED_AREAS_FLOORS] is True
+    assert stt_res["data"][CONF_STT_PRESEED_PERSONS] is True
     await hass.async_block_till_done()

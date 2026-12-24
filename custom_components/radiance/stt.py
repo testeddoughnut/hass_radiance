@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, override
 
-from homeassistant.components import stt
+from homeassistant.components import conversation, stt
+from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.helpers import (
+    area_registry as ar,
+    entity_registry as er,
+    floor_registry as fr,
+    intent,
+)
 
 from .client import RadianceError, pcm_to_wav
 from .const import (
@@ -13,8 +20,14 @@ from .const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_PRESEED_AREAS_FLOORS,
+    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     DEFAULT_STT_DELAY,
+    DEFAULT_STT_PRESEED_AREAS_FLOORS,
+    DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
+    DEFAULT_STT_PRESEED_PERSONS,
     DEFAULT_STT_STREAMING,
     LOGGER,
     SUBENTRY_STT,
@@ -25,7 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable
 
     from homeassistant.config_entries import ConfigSubentry
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import HomeAssistant, State
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
     from . import RadianceConfigEntry
@@ -63,6 +76,22 @@ SUPPORTED_LANGUAGES: list[str] = [
     "vi-VN",
     "zh-CN",
 ]
+
+
+def _entity_names(
+    hass: HomeAssistant, state: State, entry: er.RegistryEntry | None
+) -> list[str]:
+    """Return non-empty spoken names and aliases for an entity."""
+    names = [
+        cleaned
+        for raw in intent.async_get_entity_aliases(
+            hass, entry, state=state, allow_empty=False
+        )
+        if (cleaned := " ".join(raw.split()))
+    ]
+    if not names and (fallback := " ".join(state.name.split())):
+        names.append(fallback)
+    return names
 
 
 async def async_setup_entry(
@@ -162,11 +191,92 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadianceBaseLLMEntity):
         return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
     def _resolve_keywords(self) -> list[str] | None:
+        seen: set[str] = set()
+        keywords: list[str] = []
+
+        def _add(raw_name: str) -> None:
+            cleaned = " ".join(raw_name.split())
+            if not cleaned:
+                return
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                keywords.append(cleaned)
+
         raw = self.subentry.data.get(CONF_STT_KEYWORDS)
-        if not isinstance(raw, str) or not raw.strip():
-            return None
-        kws = [part.strip() for part in raw.split(",") if part.strip()]
-        return kws or None
+        if isinstance(raw, str) and raw.strip():
+            for part in raw.split(","):
+                _add(part)
+
+        preseed_persons = bool(
+            self.subentry.data.get(
+                CONF_STT_PRESEED_PERSONS, DEFAULT_STT_PRESEED_PERSONS
+            )
+        )
+        preseed_areas = bool(
+            self.subentry.data.get(
+                CONF_STT_PRESEED_AREAS_FLOORS, DEFAULT_STT_PRESEED_AREAS_FLOORS
+            )
+        )
+        preseed_entities = bool(
+            self.subentry.data.get(
+                CONF_STT_PRESEED_EXPOSED_ENTITIES,
+                DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
+            )
+        )
+
+        entity_registry = (
+            er.async_get(self.hass) if (preseed_persons or preseed_entities) else None
+        )
+
+        if preseed_persons and entity_registry is not None:
+            for state in sorted(
+                self.hass.states.async_all("person"), key=lambda s: s.entity_id
+            ):
+                entry = entity_registry.async_get(state.entity_id)
+                for name in _entity_names(self.hass, state, entry):
+                    _add(name)
+
+        if preseed_areas:
+            for floor in sorted(
+                fr.async_get(self.hass).async_list_floors(),
+                key=lambda f: f.floor_id,
+            ):
+                _add(floor.name)
+                for alias in sorted(floor.aliases):
+                    _add(alias)
+            for area in sorted(
+                ar.async_get(self.hass).async_list_areas(),
+                key=lambda a: a.id,
+            ):
+                _add(area.name)
+                for alias in sorted(area.aliases):
+                    _add(alias)
+
+        if preseed_entities and entity_registry is not None:
+            for state in sorted(
+                self.hass.states.async_all(), key=lambda s: s.entity_id
+            ):
+                if not async_should_expose(
+                    self.hass, conversation.DOMAIN, state.entity_id
+                ):
+                    continue
+                entry = entity_registry.async_get(state.entity_id)
+                for name in _entity_names(self.hass, state, entry):
+                    _add(name)
+
+        return keywords or None
+
+    def _resolve_batch_prompt(self) -> str | None:
+        """Build batch transcription prompt, matching Radiance's realtime context format."""
+        prompt = self._resolve_prompt()
+        keywords = self._resolve_keywords()
+        if not keywords:
+            return prompt
+        kw_text = ", ".join(keywords)
+        if prompt:
+            return f"{prompt}\n{kw_text}"
+        return kw_text
 
     def _can_use_realtime(self, metadata: stt.SpeechMetadata) -> bool:
         return (
@@ -253,7 +363,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadianceBaseLLMEntity):
                 filename=filename,
                 content_type=content_type,
                 language=self._resolve_language(metadata),
-                prompt=self._resolve_prompt(),
+                prompt=self._resolve_batch_prompt(),
             )
         except RadianceError as err:
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)

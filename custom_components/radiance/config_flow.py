@@ -62,6 +62,9 @@ from .const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_PRESEED_AREAS_FLOORS,
+    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -82,6 +85,9 @@ from .const import (
     DEFAULT_SPLIT_GRANULARITY,
     DEFAULT_STT_DELAY,
     DEFAULT_STT_NAME,
+    DEFAULT_STT_PRESEED_AREAS_FLOORS,
+    DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
+    DEFAULT_STT_PRESEED_PERSONS,
     DEFAULT_STT_STREAMING,
     DEFAULT_TTS_NAME,
     DEFAULT_TTS_SPEED,
@@ -902,6 +908,18 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                     TextSelectorConfig(multiline=True)
                 ),
                 probatio.Optional(CONF_STT_KEYWORDS): TextSelector(),
+                probatio.Required(
+                    CONF_STT_PRESEED_EXPOSED_ENTITIES,
+                    default=DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
+                ): BooleanSelector(),
+                probatio.Required(
+                    CONF_STT_PRESEED_AREAS_FLOORS,
+                    default=DEFAULT_STT_PRESEED_AREAS_FLOORS,
+                ): BooleanSelector(),
+                probatio.Required(
+                    CONF_STT_PRESEED_PERSONS,
+                    default=DEFAULT_STT_PRESEED_PERSONS,
+                ): BooleanSelector(),
                 probatio.Required(
                     CONF_STT_DELAY, default=DEFAULT_STT_DELAY
                 ): SelectSelector(

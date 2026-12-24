@@ -169,6 +169,9 @@
             "language": "Forced language code (leave blank for auto/HA language)",
             "prompt": "Recognition context prompt (optional)",
             "keywords": "Comma-separated keywords (optional)",
+            "preseed_exposed_entities": "Preseed exposed device & entity names",
+            "preseed_areas_floors": "Preseed area & floor names",
+            "preseed_persons": "Preseed person names",
             "delay": "Streaming settle delay"
           }
         }

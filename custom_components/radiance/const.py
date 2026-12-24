@@ -86,8 +86,14 @@ DEFAULT_TTS_SPEED: Final = 1.0
 CONF_STT_PROMPT: Final = "prompt"
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
+CONF_STT_PRESEED_EXPOSED_ENTITIES: Final = "preseed_exposed_entities"
+CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
+CONF_STT_PRESEED_PERSONS: Final = "preseed_persons"
 DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "low"
+DEFAULT_STT_PRESEED_EXPOSED_ENTITIES: Final = False
+DEFAULT_STT_PRESEED_AREAS_FLOORS: Final = False
+DEFAULT_STT_PRESEED_PERSONS: Final = False
 
 # Conversation / LLM defaults
 DEFAULT_MAX_HISTORY: Final = 20
