@@ -61,10 +61,17 @@ async def _run(args: argparse.Namespace) -> int:
             print(f"[INFO] /admin/fleet skipped ({err.status}): {err.message}")
 
         if args.chat_model:
+            chat_card = next((c for c in models if c.id == args.chat_model), None)
+            no_think = (
+                {"enable_thinking": False, "reasoning_effort": "none"}
+                if chat_card is not None and chat_card.capabilities.reasoning
+                else {}
+            )
             t0 = time.perf_counter()
             warm = await client.warm_cache(
                 args.chat_model,
                 "You are a concise Home Assistant voice assistant.",
+                extra_params=no_think,
             )
             dt_warm = (time.perf_counter() - t0) * 1000
             print(
@@ -75,6 +82,7 @@ async def _run(args: argparse.Namespace) -> int:
             t1 = time.perf_counter()
             first_token_ms: float | None = None
             parts: list[str] = []
+            cached_tok: int | str = "?"
             async for chunk in client.chat_completion_stream(
                 {
                     "model": args.chat_model,
@@ -89,16 +97,21 @@ async def _run(args: argparse.Namespace) -> int:
                         },
                     ],
                     "max_tokens": 32,
+                    **no_think,
                 },
                 session_id="smoke-test",
             ):
+                if (
+                    chunk.content or chunk.reasoning_content
+                ) and first_token_ms is None:
+                    first_token_ms = (time.perf_counter() - t1) * 1000
                 if chunk.content:
-                    if first_token_ms is None:
-                        first_token_ms = (time.perf_counter() - t1) * 1000
                     parts.append(chunk.content)
+                if chunk.usage is not None:
+                    cached_tok = chunk.usage.cached_tokens
             print(
                 f"[OK] chat stream ({args.chat_model}): TTFT={first_token_ms or 0:.0f} ms "
-                f"reply={''.join(parts).strip()!r}"
+                f"cached_tokens={cached_tok} reply={''.join(parts).strip()!r}"
             )
 
         tts_wav_bytes: bytes | None = None
