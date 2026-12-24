@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from . import RadianceConfigEntry
 
 PARALLEL_UPDATES = 0
+_MAX_TRACKED_CHAT_LOGS = 256
 
 
 async def async_setup_entry(
@@ -64,6 +65,19 @@ class RadianceConversationEntity(
             )
         self._last_llm_context: llm.LLMContext | None = None
         self._last_extra_system_prompt: str | None = None
+        # WORKAROUND (HA Core ChatLog prompt caching):
+        # HA Core's ChatLog.async_provide_llm_data() caches SystemContent across
+        # turns in an active ChatSession keyed by (agent_id, user_id, device_id,
+        # api_ids) without user_llm_prompt. Reconfiguring a conversation subentry
+        # reloads this entity without clearing HA's in-memory ChatLogs, so active
+        # sessions (Assist UI / voice satellites within the 5-minute timeout)
+        # otherwise keep sending the old instructions until a new session starts
+        # or HA restarts. Track conversation_id -> last applied raw CONF_PROMPT
+        # on this entity instance so we invalidate once after a reload or prompt
+        # edit while keeping steady-state turns static for KV caching. Remove
+        # once HA Core invalidates ChatLog on prompt changes (guarded by
+        # test_upstream_chat_log_prompt_cache_canary).
+        self._applied_prompts: dict[str, str | None] = {}
 
     @property
     @override
@@ -145,18 +159,43 @@ class RadianceConversationEntity(
     ) -> conversation.ConversationResult:
         """Process a user conversation turn with streaming."""
         options = self.subentry.data
+        prompt: str | None = options.get(CONF_PROMPT)
         llm_context = user_input.as_llm_context(DOMAIN)
         self._last_llm_context = llm_context
         self._last_extra_system_prompt = user_input.extra_system_prompt
+
+        # WORKAROUND (HA Core ChatLog prompt caching): invalidate HA's cached
+        # system prompt once when an active ChatLog predates this reloaded
+        # entity instance or its configured prompt changed. Clearing both
+        # llm_api and _llm_api_key covers current HA Core (#188523) as well as
+        # no-LLM-API prompt caching (home-assistant/core#196830).
+        conv_id = chat_log.conversation_id
+        prompt_stale = (
+            conv_id not in self._applied_prompts
+            or self._applied_prompts[conv_id] != prompt
+        )
+        if prompt_stale and (
+            chat_log.llm_api is not None
+            or getattr(chat_log, "_llm_api_key", None) is not None
+        ):
+            chat_log.llm_api = None
+            if hasattr(chat_log, "_llm_api_key"):
+                chat_log._llm_api_key = None
+
         try:
             await chat_log.async_provide_llm_data(
                 llm_context,
                 options.get(CONF_LLM_HASS_API),
-                options.get(CONF_PROMPT),
+                prompt,
                 user_input.extra_system_prompt,
             )
         except conversation.ConverseError as err:
             return err.as_conversation_result()
+
+        self._applied_prompts.pop(conv_id, None)
+        self._applied_prompts[conv_id] = prompt
+        if len(self._applied_prompts) > _MAX_TRACKED_CHAT_LOGS:
+            self._applied_prompts.pop(next(iter(self._applied_prompts)))
 
         await self._async_handle_chat_log(chat_log)
         result = conversation.async_get_result_from_chat_log(user_input, chat_log)

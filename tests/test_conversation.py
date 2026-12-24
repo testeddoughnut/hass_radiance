@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from homeassistant import config_entries
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.const import (
@@ -17,6 +18,7 @@ from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
+    chat_session,
     device_registry as dr,
     entity_registry as er,
     llm,
@@ -28,15 +30,22 @@ from custom_components.radiance.const import (
     ATTR_SATELLITE_DEVICE_ID,
     CONF_CONTINUE_CONVERSATION,
     CONF_MODEL,
+    CONF_PARALLEL_TOOL_CALLS,
     CONF_PREWARM_MODE,
     CONF_REASONING_EFFORT,
     CONF_REASONING_MAX_TOKENS,
+    CONF_SEND_SESSION_ID,
     CONF_THINKING_MODE,
     DOMAIN,
     PREWARM_MODE_ALWAYS,
+    PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
+    SECTION_ADVANCED_SETTINGS,
+    SECTION_MODEL_SETTINGS,
+    SECTION_REASONING_SETTINGS,
     SERVICE_WARM_CACHE,
     SUBENTRY_CONVERSATION,
+    THINKING_MODE_DEFAULT,
     THINKING_MODE_EFFORT,
 )
 from custom_components.radiance.entity import (
@@ -592,3 +601,200 @@ def test_trim_messages_and_encode_attachments(tmp_path: Path) -> None:
 
     with pytest.raises(HomeAssistantError, match="Unsupported attachment MIME type"):
         encode_attachments([attachments[1]], allow_documents=False)
+
+
+async def test_conversation_reconfigure_updates_prompt_in_active_session(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Reconfiguring instructions takes effect immediately on active ChatLogs.
+
+    Also verifies steady-state multi-turn requests keep the system prompt
+    static between turns so Radiance KV prefix caching is preserved.
+    """
+    api = StaticTestAPI(
+        hass=hass,
+        id="reconf_test_api",
+        name="Test API",
+        api_prompt="Control devices.",
+        tools=[],
+    )
+    unreg = llm.async_register_api(hass, api)
+    try:
+        entry = await setup_radiance_entry(
+            hass,
+            mock_radiance,
+            subentries_data=[
+                ConfigSubentryData(
+                    subentry_type=SUBENTRY_CONVERSATION,
+                    title="Reconf Agent",
+                    unique_id=None,
+                    data={
+                        CONF_MODEL: "qwen4-35b",
+                        CONF_PROMPT: "OLD INSTRUCTIONS",
+                        CONF_LLM_HASS_API: ["reconf_test_api"],
+                    },
+                )
+            ],
+        )
+        subentry_id = next(iter(entry.subentries))
+        ctx = Context(user_id="user-1")
+
+        # Turn 1 -> initial prompt rendered
+        await conversation.async_converse(
+            hass,
+            text="Hello 1",
+            conversation_id="conv-active",
+            context=ctx,
+            agent_id="conversation.reconf_agent",
+        )
+        turn1_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        assert "OLD INSTRUCTIONS" in turn1_sys
+
+        # Turn 2 (no reconfigure) -> system prompt stays static for KV caching
+        await conversation.async_converse(
+            hass,
+            text="Hello 2",
+            conversation_id="conv-active",
+            context=ctx,
+            agent_id="conversation.reconf_agent",
+        )
+        turn2_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        assert turn2_sys == turn1_sys
+
+        # Reconfigure instructions while the same ChatSession is still active
+        flow = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, SUBENTRY_CONVERSATION),
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "subentry_id": subentry_id,
+            },
+        )
+        await hass.config_entries.subentries.async_configure(
+            flow["flow_id"],
+            {
+                CONF_MODEL: "qwen4-35b",
+                CONF_PROMPT: "NEW INSTRUCTIONS",
+                CONF_LLM_HASS_API: ["reconf_test_api"],
+                SECTION_MODEL_SETTINGS: {},
+                SECTION_REASONING_SETTINGS: {
+                    CONF_THINKING_MODE: THINKING_MODE_DEFAULT,
+                },
+                SECTION_ADVANCED_SETTINGS: {
+                    CONF_PARALLEL_TOOL_CALLS: True,
+                    CONF_SEND_SESSION_ID: True,
+                    CONF_CONTINUE_CONVERSATION: True,
+                    CONF_PREWARM_MODE: PREWARM_MODE_OFF,
+                },
+            },
+        )
+        await hass.async_block_till_done()
+
+        # Turn 3 on the SAME conversation_id picks up the updated instructions
+        await conversation.async_converse(
+            hass,
+            text="Hello 3",
+            conversation_id="conv-active",
+            context=ctx,
+            agent_id="conversation.reconf_agent",
+        )
+        turn3_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        assert "NEW INSTRUCTIONS" in turn3_sys
+        assert "OLD INSTRUCTIONS" not in turn3_sys
+
+        # Turn 4 resumes static prompt reuse for KV caching
+        await conversation.async_converse(
+            hass,
+            text="Hello 4",
+            conversation_id="conv-active",
+            context=ctx,
+            agent_id="conversation.reconf_agent",
+        )
+        turn4_sys = mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        assert turn4_sys == turn3_sys
+    finally:
+        unreg()
+
+
+async def test_upstream_chat_log_prompt_cache_canary(hass: HomeAssistant) -> None:
+    """Canary for HA Core ChatLog.async_provide_llm_data ignoring prompt edits.
+
+    HA Core caches chat_log.content[0] across turns in the same ChatSession
+    keyed by (agent_id, user_id, device_id, api_ids) without user_llm_prompt.
+    RadianceConversationEntity works around this by clearing chat_log.llm_api
+    and chat_log._llm_api_key once when a session predates a reload or prompt
+    change.
+
+    If this test fails after upgrading Home Assistant, HA Core either fixed
+    prompt-change invalidation natively or refactored ChatLog._llm_api_key —
+    re-evaluate and remove the workaround in
+    custom_components/radiance/conversation.py along with this canary.
+    """
+    api = StaticTestAPI(
+        hass=hass,
+        id="canary_api",
+        name="Canary API",
+        api_prompt="Canary tools.",
+        tools=[],
+    )
+    unreg = llm.async_register_api(hass, api)
+    ctx = Context(user_id="canary-user")
+    llm_context = llm.LLMContext(
+        platform=DOMAIN,
+        context=ctx,
+        language="en",
+        assistant=conversation.DOMAIN,
+        device_id=None,
+        agent_id="conversation.canary_agent",
+    )
+
+    try:
+        # Turn 1: establish a live ChatSession / ChatLog with the initial prompt
+        with (
+            chat_session.async_get_chat_session(
+                hass, "canary-conv", context=ctx
+            ) as session,
+            conversation.async_get_chat_log(hass, session) as chat_log,
+        ):
+            await chat_log.async_provide_llm_data(
+                llm_context,
+                ["canary_api"],
+                "OLD INSTRUCTIONS",
+                None,
+            )
+            chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+            chat_log.async_add_assistant_content_without_tools(
+                conversation.AssistantContent(
+                    agent_id="conversation.canary_agent",
+                    content="Hello",
+                )
+            )
+            assert hasattr(chat_log, "_llm_api_key"), (
+                "HA Core removed or renamed ChatLog._llm_api_key; review the "
+                "prompt-cache workaround in custom_components/radiance/conversation.py."
+            )
+            assert "OLD INSTRUCTIONS" in chat_log.content[0].content
+
+        # Turn 2 on the same session with updated user_llm_prompt (bypassing Radiance)
+        with (
+            chat_session.async_get_chat_session(
+                hass, "canary-conv", context=ctx
+            ) as session,
+            conversation.async_get_chat_log(hass, session) as chat_log,
+        ):
+            await chat_log.async_provide_llm_data(
+                llm_context,
+                ["canary_api"],
+                "NEW INSTRUCTIONS",
+                None,
+            )
+            current_prompt = chat_log.content[0].content
+
+        canary_msg = (
+            "HA Core ChatLog.async_provide_llm_data now refreshes the cached "
+            "system prompt when user_llm_prompt changes! Remove the workaround "
+            "in custom_components/radiance/conversation.py and delete this canary."
+        )
+        assert "OLD INSTRUCTIONS" in current_prompt, canary_msg
+        assert "NEW INSTRUCTIONS" not in current_prompt, canary_msg
+    finally:
+        unreg()
