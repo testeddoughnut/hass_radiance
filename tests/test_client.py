@@ -115,7 +115,8 @@ async def test_chat_stream_and_session_header(
     assert "".join(c.content or "" for c in chunks) == "Hello world!"
     assert chunks[-1].usage is not None
     assert chunks[-1].usage.cached_tokens == 40
-    _, headers = mock_server.chat_requests[0]
+    req_body, headers = mock_server.chat_requests[0]
+    assert req_body["stream_options"] == {"include_usage": True}
     assert headers["X-Session-Id"] == "conv-123"
 
 
@@ -229,6 +230,33 @@ async def test_tts_ws_error(
     with pytest.raises(RadianceWebSocketError, match="model does not make audio"):
         async for _ in client.stream_speech("ming3-tts", text_gen()):
             pass
+
+    mock_server.speech_ws_error = None
+
+    # Empty/whitespace utterance still yields a valid 44-byte silent WAV container
+    async def empty_gen() -> AsyncGenerator[str]:
+        yield "   "
+
+    empty_chunks = [
+        c async for c in client.stream_speech("ming3-tts", empty_gen(), wrap_wav=True)
+    ]
+    assert len(empty_chunks) == 1
+    assert empty_chunks[0][:4] == b"RIFF"
+    assert len(empty_chunks[0]) == 44
+
+    # WS close reason from Radiance (e.g. unauthorized 1008) is preserved in error message
+    async with aiohttp.ClientSession() as bad_session:
+        bad_client = RadianceClient(mock_server.base_url, bad_session, api_key="wrong")
+        with pytest.raises(RadianceWebSocketError, match="1008: unauthorized"):
+            async for _ in bad_client.stream_speech("ming3-tts", text_gen()):
+                pass
+
+        async def pcm_gen() -> AsyncGenerator[bytes]:
+            yield b"\x00" * 4000
+
+        with pytest.raises(RadianceWebSocketError, match="1008: unauthorized"):
+            async for _ in bad_client.stream_transcription("qwen3-asr", pcm_gen()):
+                pass
 
 
 async def test_stt_batch_and_realtime_streaming(

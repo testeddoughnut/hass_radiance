@@ -29,6 +29,10 @@ def test_normalize_base_url() -> None:
     )
     with pytest.raises(ValueError, match="Invalid Radiance URL"):
         normalize_base_url("localhost:8000")
+    with pytest.raises(ValueError, match="Invalid Radiance URL"):
+        normalize_base_url("http://localhost:8000/#fleet")
+    with pytest.raises(ValueError, match="Invalid Radiance URL"):
+        normalize_base_url("http://localhost:8000/?tab=models")
 
 
 def test_parse_and_snap_size() -> None:

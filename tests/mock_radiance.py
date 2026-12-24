@@ -413,6 +413,28 @@ class MockRadianceServer:
         elif self.chat_stream_chunks is not None:
             chunks = self.chat_stream_chunks
         else:
+            final_chunk: dict[str, Any] = {
+                "model": body.get("model", "qwen4-35b"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": "world!"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            stream_opts = body.get("stream_options")
+            usage_opt = body.get("usage")
+            include_usage = (
+                isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage"))
+            ) or (isinstance(usage_opt, dict) and bool(usage_opt.get("include")))
+            if include_usage:
+                final_chunk["usage"] = {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 5,
+                    "total_tokens": 55,
+                    "prompt_tokens_details": {"cached_tokens": 40},
+                }
             chunks = [
                 {
                     "model": body.get("model", "qwen4-35b"),
@@ -437,22 +459,7 @@ class MockRadianceServer:
                         }
                     ],
                 },
-                {
-                    "model": body.get("model", "qwen4-35b"),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": "world!"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": 50,
-                        "completion_tokens": 5,
-                        "total_tokens": 55,
-                        "prompt_tokens_details": {"cached_tokens": 40},
-                    },
-                },
+                final_chunk,
             ]
 
         resp = web.StreamResponse(

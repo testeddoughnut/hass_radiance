@@ -21,7 +21,12 @@ from .exceptions import (
     RadianceModelLoadError,
     RadianceWebSocketError,
 )
-from .media import build_systemone_payload, make_streaming_wav_header, normalize_size
+from .media import (
+    build_systemone_payload,
+    make_streaming_wav_header,
+    normalize_size,
+    pcm_to_wav,
+)
 from .models import (
     AudioVoices,
     ChatCompletionResponse,
@@ -57,7 +62,12 @@ def normalize_base_url(url: str) -> str:
     if cleaned.endswith("/v1"):
         cleaned = cleaned[:-3].rstrip("/")
     parts = urlsplit(cleaned)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
         raise ValueError(f"Invalid Radiance URL: {url!r}")
     return cleaned
 
@@ -366,7 +376,9 @@ class RadianceClient:
         session_id: str | None = None,
     ) -> AsyncGenerator[ChatStreamChunk]:
         """Stream SSE chunks from POST /v1/chat/completions."""
-        body = {**payload, "stream": True}
+        body: dict[str, Any] = {**payload, "stream": True}
+        if "stream_options" not in body and "usage" not in body:
+            body["stream_options"] = {"include_usage": True}
         extra_headers: dict[str, str] = {"Accept": "text/event-stream"}
         if session_id:
             extra_headers["X-Session-Id"] = session_id
@@ -763,7 +775,16 @@ class RadianceClient:
         header_sent = False
 
         try:
-            async for msg in ws:
+            while True:
+                try:
+                    msg = await ws.receive()
+                except (aiohttp.ClientError, TimeoutError) as err:
+                    if sender_exc is not None:
+                        break
+                    raise RadianceConnectionError(
+                        f"Speech stream WebSocket receive failed: {err}"
+                    ) from err
+
                 if msg.type is aiohttp.WSMsgType.BINARY:
                     if msg.data:
                         yield msg.data
@@ -802,14 +823,28 @@ class RadianceClient:
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
-                    close_code = ws.close_code
+                    close_code = (
+                        msg.data
+                        if isinstance(msg.data, int) and not isinstance(msg.data, bool)
+                        else ws.close_code
+                    )
+                    reason = (
+                        msg.extra.strip()
+                        if isinstance(msg.extra, str) and msg.extra.strip()
+                        else None
+                    )
                     if sender_exc is None and close_code not in (None, 1000):
+                        detail = (
+                            f"{close_code}: {reason}" if reason else str(close_code)
+                        )
                         raise RadianceWebSocketError(
-                            f"Speech stream closed unexpectedly (code {close_code})",
+                            f"Speech stream closed unexpectedly (code {detail})",
                             close_code=close_code,
                         )
                     break
                 elif msg.type is aiohttp.WSMsgType.ERROR:
+                    if sender_exc is not None:
+                        break
                     raise RadianceConnectionError(
                         f"Speech stream WebSocket error: {ws.exception()}"
                     )
@@ -819,6 +854,8 @@ class RadianceClient:
             # Propagate any sender failure (unless cancelled during normal close)
             if sender_task.done() and not sender_task.cancelled():
                 sender_task.result()
+            if wrap_wav and not header_sent:
+                yield pcm_to_wav(b"", 24000)
         finally:
             if not sender_task.done():
                 sender_task.cancel()
@@ -980,7 +1017,16 @@ class RadianceClient:
 
         try:
             sender_task = asyncio.create_task(_send_audio())
-            async for msg in ws:
+            while True:
+                try:
+                    msg = await ws.receive()
+                except (aiohttp.ClientError, TimeoutError) as err:
+                    if sender_exc is not None:
+                        break
+                    raise RadianceConnectionError(
+                        f"Realtime STT WebSocket receive failed: {err}"
+                    ) from err
+
                 if msg.type is aiohttp.WSMsgType.TEXT:
                     try:
                         event = json.loads(msg.data)
@@ -1089,21 +1135,36 @@ class RadianceClient:
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
+                    close_code = (
+                        msg.data
+                        if isinstance(msg.data, int) and not isinstance(msg.data, bool)
+                        else ws.close_code
+                    )
+                    reason = (
+                        msg.extra.strip()
+                        if isinstance(msg.extra, str) and msg.extra.strip()
+                        else None
+                    )
                     if (
                         not commit_skipped_too_short
                         and sender_exc is None
-                        and ws.close_code
+                        and close_code
                         not in (
                             None,
                             1000,
                         )
                     ):
+                        detail = (
+                            f"{close_code}: {reason}" if reason else str(close_code)
+                        )
                         raise RadianceWebSocketError(
-                            f"Realtime STT closed unexpectedly (code {ws.close_code})",
-                            close_code=ws.close_code,
+                            f"Realtime STT closed unexpectedly (code {detail})",
+                            close_code=close_code,
                         )
                     break
                 elif msg.type is aiohttp.WSMsgType.ERROR:
+                    if sender_exc is not None:
+                        break
                     raise RadianceConnectionError(
                         f"Realtime STT WebSocket error: {ws.exception()}"
                     )
