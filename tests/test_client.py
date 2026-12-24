@@ -320,6 +320,31 @@ async def test_stt_realtime_too_short_and_autosplit(
     assert events2[-1].text == "first part second part"
 
 
+async def test_stt_realtime_partials_do_not_double_settled_words(
+    client: RadianceClient, mock_server: MockRadianceServer
+) -> None:
+    """Advancing delta strips matching or stale tentative text so words never double."""
+    mock_server.realtime_partials = [
+        ("", "What's the status of?"),
+        ("What's", " the status of the cooler?"),
+        (" the status of", " the Coolertron 3000?"),
+    ]
+    mock_server.realtime_transcript = "What's the status of the Coolertron 3000?"
+
+    async def pcm_gen() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 4000
+
+    events = [ev async for ev in client.stream_transcription("qwen3-asr", pcm_gen())]
+    partials = [e.text for e in events if e.kind == "partial"]
+    assert partials == [
+        "What's the status of?",
+        "What's the status of the cooler?",
+        "What's the status of the Coolertron 3000?",
+    ]
+    assert events[-1].kind == "completed"
+    assert events[-1].text == "What's the status of the Coolertron 3000?"
+
+
 async def test_chat_stream_multibyte_utf8_split_across_chunks(
     client: RadianceClient, mock_server: MockRadianceServer
 ) -> None:

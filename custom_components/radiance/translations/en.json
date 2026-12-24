@@ -370,7 +370,7 @@
               },
               "data_description": {
                 "streaming": "Stream 16-bit mono PCM audio live over WebSocket for partial transcripts and low latency. Disable to transcribe buffered audio over HTTP.",
-                "delay": "How long realtime streaming waits before finalizing partial words. Lower values respond faster; higher values improve phrasing accuracy.",
+                "delay": "How long realtime streaming waits before finalizing partial words. Lower values respond faster; higher values improve phrasing accuracy and reduce mid-utterance lock-ins.",
                 "prewarm_mode": "Pre-compute Radiance's KV cache for the recognition context and keywords on chat-capable speech-to-text models."
               }
             },
@@ -383,7 +383,7 @@
                 "preseed_targets": "Preseed vocabulary from Home Assistant"
               },
               "data_description": {
-                "prompt": "Optional context or spelling hints sent to the speech model. Supports Home Assistant Jinja templates; avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
+                "prompt": "Optional background context or vocabulary formatting sent to the speech model. Do not enter chat or formatting instructions (speech models are not instruction-following LLMs and may echo instructions). Supports Home Assistant Jinja templates with a `keywords` list variable containing your custom and preseeded vocabulary (for example, joining `keywords` with commas or newlines using the `join` filter). If `keywords` is omitted or the prompt is blank, keywords are appended one per line automatically. Avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
                 "keywords": "Specific names, places, or terms to bias transcription toward.",
                 "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. Labels expand to all tagged areas, devices, and entities; use **Exclude target** below to omit specific items from selected labels. New setups include persons by default; keeping this list focused reduces silence hallucinations."
               }

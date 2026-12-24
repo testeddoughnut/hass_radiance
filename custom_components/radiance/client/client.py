@@ -1059,6 +1059,14 @@ class RadianceClient:
                             settled_by_item[item_id] = (
                                 settled_by_item.get(item_id, "") + delta_text
                             )
+                            prev_tent = tentative_by_item.get(item_id, "")
+                            if prev_tent:
+                                if prev_tent.startswith(delta_text):
+                                    tentative_by_item[item_id] = prev_tent[
+                                        len(delta_text) :
+                                    ]
+                                else:
+                                    tentative_by_item.pop(item_id, None)
                             combined = _combined_partial()
                             if combined and combined != last_partial:
                                 last_partial = combined

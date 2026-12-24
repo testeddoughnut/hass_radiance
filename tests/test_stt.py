@@ -33,7 +33,10 @@ from custom_components.radiance.const import (
     STT_LANGUAGE_MODE_PIPELINE,
     SUBENTRY_STT,
 )
-from custom_components.radiance.stt import _is_context_echo
+from custom_components.radiance.stt import (
+    _is_context_echo,
+    _strip_trailing_keyword_echo,
+)
 
 from .conftest import setup_radiance_entry
 
@@ -100,10 +103,10 @@ async def test_stt_realtime_streaming_with_partials(
     tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
         "transcription"
     ]
-    # Default language mode is auto-detect (None)
+    # Default language mode is auto-detect (None); keywords are newline-formatted in prompt
     assert tr_cfg["language"] is None
-    assert tr_cfg["prompt"] == "Smart home commands"
-    assert tr_cfg["keywords"] == ["kitchen", "bedroom"]
+    assert tr_cfg["prompt"] == "Smart home commands\nkitchen\nbedroom"
+    assert "keywords" not in tr_cfg
     assert tr_cfg["delay"] == "low"
 
 
@@ -324,8 +327,10 @@ async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclu
     tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
         "transcription"
     ]
-    assert tr_cfg["prompt"] == "Household prompt."
-    kws = tr_cfg["keywords"]
+    assert "keywords" not in tr_cfg
+    prompt_lines = tr_cfg["prompt"].splitlines()
+    assert prompt_lines[0] == "Household prompt."
+    kws = prompt_lines[1:]
     assert kws[:2] == ["living room", "Radiance"]
     assert "Living Room" not in kws  # case-insensitive dedup with manual keyword
     assert "Upstairs" in kws
@@ -354,7 +359,7 @@ async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclu
     tr_cfg_2 = mock_radiance.realtime_updates[1]["session"]["audio"]["input"][
         "transcription"
     ]
-    assert "Parlor" in tr_cfg_2["keywords"]
+    assert "Parlor" in tr_cfg_2["prompt"].splitlines()[1:]
 
 
 def test_stt_echo_guard_heuristics() -> None:
@@ -433,6 +438,140 @@ def test_stt_echo_guard_heuristics() -> None:
         )
         is False
     )
+
+
+def test_stt_trailing_keyword_echo_trimming() -> None:
+    """Trailing keyword-list continuations are trimmed while preserving spoken text."""
+    kws = ["Coolertron 3000", "Alice Smith", "J. Bob Smith"]
+    assert (
+        _strip_trailing_keyword_echo(
+            "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?",
+            keywords=kws,
+        )
+        == "What's the status of the Coolertron 3000?"
+    )
+    assert (
+        _strip_trailing_keyword_echo(
+            "What's the status of the Coolertron 3000? Alice Smith, J. Bob Smith.",
+            keywords=kws,
+        )
+        == "What's the status of the Coolertron 3000?"
+    )
+    assert (
+        _strip_trailing_keyword_echo(
+            "Check the Coolertron 3000, Alice Smith, J. Bob Smith",
+            keywords=kws,
+        )
+        == "Check the Coolertron 3000"
+    )
+
+    # Legitimate utterances must remain intact
+    device_kws = ["Kitchen", "Living Room", "Office Light"]
+    assert (
+        _strip_trailing_keyword_echo(
+            "Turn off the Kitchen, Living Room, and Office Light",
+            keywords=device_kws,
+        )
+        == "Turn off the Kitchen, Living Room, and Office Light"
+    )
+    assert (
+        _strip_trailing_keyword_echo(
+            "Check Alice Smith, J. Bob Smith?",
+            keywords=kws,
+        )
+        == "Check Alice Smith, J. Bob Smith?"
+    )
+    assert (
+        _strip_trailing_keyword_echo(
+            "What's the status of the Coolertron 3000?",
+            keywords=kws,
+        )
+        == "What's the status of the Coolertron 3000?"
+    )
+    # Full-utterance echoes (anchor_start == 0) are left to _is_context_echo
+    assert (
+        _strip_trailing_keyword_echo(
+            "Coolertron 3000, Alice Smith, J. Bob Smith",
+            keywords=kws,
+        )
+        == "Coolertron 3000, Alice Smith, J. Bob Smith"
+    )
+
+
+async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Realtime and batch STT trim trailing keyword continuations and default delay to medium."""
+    hallucinated = (
+        "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?"
+    )
+    mock_radiance.realtime_partials = [
+        (
+            "What's the status of the Coolertron 3000",
+            ", Alice Smith, J. Bob Smith?",
+        )
+    ]
+    mock_radiance.realtime_transcript = hallucinated
+    mock_radiance.transcription_text = hallucinated
+
+    kws = ["Coolertron 3000", "Alice Smith", "J. Bob Smith"]
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Trim Realtime ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_KEYWORDS: kws,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Trim Batch ASR",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: False,
+                CONF_STT_KEYWORDS: kws,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    rt_entity = stt.async_get_speech_to_text_entity(hass, "stt.trim_realtime_asr")
+    assert rt_entity is not None
+    rt_results = [
+        item
+        async for item in rt_entity.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+    partials = [r.text for r in rt_results if isinstance(r, stt.PartialSpeechResult)]
+    finals = [r for r in rt_results if isinstance(r, stt.SpeechResult)]
+    assert all("Alice" not in p for p in partials)
+    assert len(finals) == 1
+    assert finals[0].result is stt.SpeechResultState.SUCCESS
+    assert finals[0].text == "What's the status of the Coolertron 3000?"
+
+    tr_cfg = mock_radiance.realtime_updates[-1]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert tr_cfg["delay"] == "medium"
+    assert tr_cfg["prompt"] == "Coolertron 3000\nAlice Smith\nJ. Bob Smith"
+    assert "keywords" not in tr_cfg
+
+    batch_entity = stt.async_get_speech_to_text_entity(hass, "stt.trim_batch_asr")
+    assert batch_entity is not None
+    batch_res = await batch_entity.internal_async_process_audio_stream(
+        _pcm_metadata(), mic_stream()
+    )
+    assert batch_res.result is stt.SpeechResultState.SUCCESS
+    assert batch_res.text == "What's the status of the Coolertron 3000?"
 
 
 async def test_stt_echo_guard_suppresses_realtime_and_batch_hallucinations(
@@ -544,7 +683,7 @@ async def test_stt_batch_merges_prompt_and_preseeded_keywords(
     assert result.result is stt.SpeechResultState.SUCCESS
     assert (
         mock_radiance.transcription_requests[0]["prompt"]
-        == "Household voice commands\nSonos, Kathryn"
+        == "Household voice commands\nSonos\nKathryn"
     )
 
 
@@ -613,7 +752,7 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
     assert warm_body["model"] == "qwen3-asr"
     assert warm_body["priority"] == -1
     assert warm_body["max_tokens"] == 1
-    assert warm_body["messages"][0]["content"] == "Smart home\nSonos, Kathryn"
+    assert warm_body["messages"][0]["content"] == "Smart home\nSonos\nKathryn"
 
     warm_state = hass.states.get("stt.warm_asr")
     assert warm_state is not None
@@ -635,7 +774,7 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
     assert await warm_entity.async_warm_cache(force=False) is True
     assert (
         mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
-        == "Smart home\nSonos, Kathryn, Siobhan"
+        == "Smart home\nSonos\nKathryn\nSiobhan"
     )
 
     # Manual radiance.warm_cache service works on STT entities
@@ -685,8 +824,96 @@ async def test_stt_jinja_prompt_rendering(
     tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
         "transcription"
     ]
-    assert tr_cfg["prompt"] == "Current guest: Alistair"
-    assert tr_cfg["keywords"] == ["Sonos"]
+    assert tr_cfg["prompt"] == "Current guest: Alistair\nSonos"
+    assert "keywords" not in tr_cfg
+
+
+async def test_stt_jinja_prompt_keywords_variable(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Templates referencing `keywords` control formatting across realtime, batch, and prewarm."""
+    hass.states.async_set("person.alice", "home", {"friendly_name": "Alice Smith"})
+    tpl = "{% if keywords %}Vocabulary: {{ keywords | join(', ') }}.{% endif %}"
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Custom Format RT",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: tpl,
+                CONF_STT_KEYWORDS: ["Coolertron 3000"],
+                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Custom Format Batch",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: False,
+                CONF_STT_PROMPT: tpl,
+                CONF_STT_KEYWORDS: ["Coolertron 3000"],
+                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Empty Keywords RT",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: tpl,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    expected = "Vocabulary: Coolertron 3000, Alice Smith."
+    # Prewarm uses the exact same rendered template (no duplicate appended keywords)
+    assert len(mock_radiance.chat_requests) == 1
+    assert mock_radiance.chat_requests[0][0]["messages"][0]["content"] == expected
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    rt = stt.async_get_speech_to_text_entity(hass, "stt.custom_format_rt")
+    assert rt is not None
+    _ = [
+        item
+        async for item in rt.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+    tr_cfg = mock_radiance.realtime_updates[0]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert tr_cfg["prompt"] == expected
+    assert "keywords" not in tr_cfg
+
+    batch = stt.async_get_speech_to_text_entity(hass, "stt.custom_format_batch")
+    assert batch is not None
+    await batch.internal_async_process_audio_stream(_pcm_metadata(), mic_stream())
+    assert mock_radiance.transcription_requests[0]["prompt"] == expected
+
+    empty_rt = stt.async_get_speech_to_text_entity(hass, "stt.empty_keywords_rt")
+    assert empty_rt is not None
+    _ = [
+        item
+        async for item in empty_rt.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), mic_stream()
+        )
+    ]
+    empty_cfg = mock_radiance.realtime_updates[1]["session"]["audio"]["input"][
+        "transcription"
+    ]
+    assert "prompt" not in empty_cfg
+    assert "keywords" not in empty_cfg
 
 
 async def test_stt_invalid_jinja_prompt_returns_error_state(

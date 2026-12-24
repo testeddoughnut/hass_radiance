@@ -153,4 +153,34 @@ Answer `GET /v1/audio/voices` directly on `Front` using the configured voice dir
 **Impact on `hass_radiance`:**
 Allows Home Assistant TTS setup and config flows to populate both voice-library and built-in voices immediately for cold/parked TTS models without waking them.
 
+---
+
+## 11. Require Multi-Pass Prefix Agreement (LocalAgreement) for `/v1/realtime` Settling
+
+**Where:** `core/server/realtime.cpp` (`finish_pass()`, lines 864–870, and `start_pass()`, line 770)
+
+**Current behavior:**
+After `kSettleAfterSeconds` (1.0 s), `finish_pass()` permanently settles `ids[:-unsettled]` from a **single** interim pass whenever `ids.size() - unsettled > t->settled.size()`, and `start_pass()` forces every subsequent pass (including the final committed pass) to decode from `t->settled`. On mid-word truncated audio clips, autoregressive ASR models like Qwen3-ASR can transiently overshoot or echo context vocabulary on a single interim pass; when that overshoot exceeds `unsettled` tokens (3–10), the hallucinated tokens are frozen into `t->settled` and survive into the final transcript even when the full clip would transcribe cleanly in batch mode.
+
+**Recommendation:**
+Require longest-common-prefix agreement across at least two consecutive interim passes (e.g. LocalAgreement-2, optionally bounded by a plausible tokens-per-second cap) before advancing `t->settled`, and/or allow the final committed pass to re-decode cleanly when the committed transcript diverges significantly from speculative interim tokens.
+
+**Impact on `hass_radiance`:**
+Prevents transient mid-utterance context hallucinations or premature word guesses from being permanently locked into final Assist voice commands during low-latency streaming.
+
+---
+
+## 12. Model-Aware Keyword Formatting in `RadAudioFormat` and `/v1/realtime`
+
+**Where:** `core/server/realtime.cpp` (`RealtimeSession::context()`, lines 185–192) and `abi/rad_builder.h` (`RadAudioFormat`)
+
+**Current behavior:**
+`WS /v1/realtime` accepts `session.audio.input.transcription.keywords`, while `POST /v1/audio/transcriptions` does not, and `RealtimeSession::context()` simply concatenates `keywords` onto `prompt` after `\n` joined by `", "` with no framing or label — regardless of architecture (models without a `{context}` slot such as Cohere Transcribe 2 silently ignore both). On Qwen3-ASR, placing an unlabeled comma-separated list directly after a prompt encourages mid-utterance copy-continuation across unrelated terms (`term1, term2, term3`).
+
+**Recommendation:**
+Let speech architecture plugins declare how (and whether) they format vocabulary hints (for example, newline-separated items or `Vocabulary: ...`), apply the same formatting consistently across `/v1/realtime` and `/v1/audio/transcriptions`, and expose context/keyword support in `/v1/models` capabilities.
+
+**Impact on `hass_radiance`:**
+Eliminates the need for `hass_radiance` to bypass `transcription.keywords` and pre-format newline-separated vocabulary inside `prompt` to prevent copy-continuation and keep KV prefix-cache digests aligned across realtime, batch, and pre-warming.
+
 

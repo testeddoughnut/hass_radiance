@@ -18,6 +18,11 @@ from homeassistant.helpers import (
     intent,
     template,
 )
+from jinja2 import (
+    Environment as JinjaEnvironment,
+    TemplateSyntaxError,
+    meta as jinja_meta,
+)
 
 from .client import RadianceError, pcm_to_wav
 from .const import (
@@ -86,6 +91,10 @@ SUPPORTED_LANGUAGES: list[str] = [
 
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_LIST_SEP_RE = re.compile(r"^[\s,.;:?!\-\u2013\u2014]+$")
+_LIST_PUNCT_CHARS = frozenset(",;.:?!\n-\u2013\u2014")
+_TERMINAL_PUNCT_RE = re.compile(r"^[.!?…]+$")
+_JINJA_ENV = JinjaEnvironment()
 _MIN_PROMPT_ECHO_WORDS = 4
 _MIN_CONTEXT_SLICE_WORDS = 6
 _MIN_ORDERED_KEYWORD_HITS = 3
@@ -97,6 +106,15 @@ _CONTEXT_SPAN_RATIO = 0.70
 def _normalize_words(text: str) -> list[str]:
     """Return lowercased word tokens for context-echo comparison."""
     return _WORD_RE.findall(text.casefold())
+
+
+def _template_uses_variable(raw: str, name: str) -> bool:
+    """Return True if a Jinja template references the given top-level variable."""
+    try:
+        ast = _JINJA_ENV.parse(raw)
+    except TemplateSyntaxError:
+        return False
+    return name in jinja_meta.find_undeclared_variables(ast)
 
 
 def _ordered_keyword_coverage(
@@ -187,6 +205,84 @@ def _is_context_echo(
                 return True
 
     return False
+
+
+def _strip_trailing_keyword_echo(
+    text: str,
+    *,
+    keywords: list[str] | None,
+) -> str:
+    """Trim a trailing punctuation-only run of >= 3 ordered keywords from a transcript.
+
+    Catches partial copy-continuation hallucinations (for example,
+    "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?")
+    where an autoregressive ASR model appends subsequent keywords from the
+    recognition list after matching a spoken term, without discarding the real
+    utterance.
+    """
+    if not text or not keywords:
+        return text
+
+    kw_word_lists = [words for kw in keywords if (words := _normalize_words(kw))]
+    if len(kw_word_lists) < _MIN_ORDERED_KEYWORD_HITS:
+        return text
+
+    matches = list(_WORD_RE.finditer(text))
+    if not matches:
+        return text
+    words = [m.group(0).casefold() for m in matches]
+    n_tok = len(words)
+
+    memo: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
+
+    def _best_chain(end_tok: int, max_kw_idx: int) -> tuple[tuple[int, int], ...]:
+        state = (end_tok, max_kw_idx)
+        if state in memo:
+            return memo[state]
+        best: tuple[tuple[int, int], ...] = ()
+        for k_idx in range(max_kw_idx, -1, -1):
+            kw_words = kw_word_lists[k_idx]
+            k_len = len(kw_words)
+            start_tok = end_tok - k_len
+            if start_tok < 0 or words[start_tok:end_tok] != kw_words:
+                continue
+            cand: tuple[tuple[int, int], ...] = ((start_tok, end_tok),)
+            if start_tok > 0 and k_idx > 0:
+                gap = text[matches[start_tok - 1].end() : matches[start_tok].start()]
+                if _LIST_SEP_RE.match(gap) and any(
+                    ch in _LIST_PUNCT_CHARS for ch in gap
+                ):
+                    prefix_chain = _best_chain(start_tok, k_idx - 1)
+                    if prefix_chain:
+                        cand = (*prefix_chain, (start_tok, end_tok))
+            if len(cand) > len(best):
+                best = cand
+        memo[state] = best
+        return best
+
+    chain = _best_chain(n_tok, len(kw_word_lists) - 1)
+    if len(chain) < _MIN_ORDERED_KEYWORD_HITS:
+        return text
+
+    anchor_start, anchor_end = chain[0]
+    if anchor_start == 0:
+        return text
+
+    trimmed = text[: matches[anchor_end - 1].end()].rstrip()
+    anchor_gap = text[
+        matches[anchor_end - 1].end() : matches[anchor_end].start()
+    ].strip()
+    if anchor_gap and _TERMINAL_PUNCT_RE.match(anchor_gap):
+        return trimmed + anchor_gap
+
+    tail_punct = text[matches[-1].end() :].strip()
+    if (
+        tail_punct
+        and _TERMINAL_PUNCT_RE.match(tail_punct)
+        and not trimmed.endswith((".", "!", "?", "…"))
+    ):
+        trimmed += tail_punct
+    return trimmed
 
 
 def _entity_names(
@@ -328,20 +424,26 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             return configured_clean.split("-", 1)[0]
         return None
 
-    def _resolve_prompt(self) -> str | None:
+    def _resolve_prompt(
+        self,
+        keywords: list[str] | None = None,
+    ) -> tuple[str | None, bool]:
+        """Render the optional Jinja context prompt with `keywords` exposed."""
         raw = self.subentry.data.get(CONF_STT_PROMPT)
         if not isinstance(raw, str) or not raw.strip():
-            return None
+            return None, False
+        uses_keywords = _template_uses_variable(raw, "keywords")
         try:
             rendered = template.Template(raw, self.hass).async_render(
-                parse_result=False
+                variables={"keywords": keywords or []},
+                parse_result=False,
             )
         except TemplateError as err:
             raise HomeAssistantError(
                 f"Error rendering Radiance STT prompt template: {err}"
             ) from err
         text = str(rendered).strip()
-        return text or None
+        return text or None, uses_keywords
 
     def _resolve_keywords(self) -> list[str] | None:
         seen: set[str] = set()
@@ -459,22 +561,33 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                         add_keyword(alias)
 
     @staticmethod
-    def _combine_batch_prompt(
+    def _combine_context_prompt(
         prompt: str | None,
         keywords: list[str] | None,
+        *,
+        prompt_uses_keywords: bool = False,
     ) -> str | None:
-        """Build batch transcription prompt, matching Radiance's realtime context format."""
-        if not keywords:
+        """Build recognition context prompt with one keyword per line.
+
+        When `prompt_uses_keywords` is True, the rendered prompt already controls
+        how `keywords` are formatted and is returned verbatim. Otherwise,
+        keywords are appended one per line so autoregressive ASR models do not
+        copy-continue `, <next keyword>` and realtime, batch, and prefix-cache
+        pre-warming stay byte-for-byte identical.
+        """
+        if prompt_uses_keywords or not keywords:
             return prompt
-        kw_text = ", ".join(keywords)
+        kw_text = "\n".join(keywords)
         if prompt:
             return f"{prompt}\n{kw_text}"
         return kw_text
 
-    def _resolve_batch_prompt(self) -> str | None:
-        """Resolve and combine prompt and keywords for batch/prewarm use."""
-        return self._combine_batch_prompt(
-            self._resolve_prompt(), self._resolve_keywords()
+    def _resolve_context_prompt(self) -> str | None:
+        """Resolve and combine prompt and keywords for realtime, batch, and prewarm."""
+        keywords = self._resolve_keywords()
+        prompt, uses_keywords = self._resolve_prompt(keywords)
+        return self._combine_context_prompt(
+            prompt, keywords, prompt_uses_keywords=uses_keywords
         )
 
     def _filter_echo(
@@ -485,16 +598,26 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         keywords: list[str] | None,
         is_partial: bool = False,
     ) -> str:
-        """Suppress transcripts that echo back the sent recognition context."""
-        if not text or not _is_context_echo(text, prompt=prompt, keywords=keywords):
+        """Suppress full context echoes and trim trailing keyword continuations."""
+        if not text:
             return text
-        if not is_partial:
+        if _is_context_echo(text, prompt=prompt, keywords=keywords):
+            if not is_partial:
+                LOGGER.warning(
+                    "Suppressed likely STT context-echo hallucination for %s: %.120r",
+                    self.model_id,
+                    text,
+                )
+            return ""
+        trimmed = _strip_trailing_keyword_echo(text, keywords=keywords)
+        if trimmed != text and not is_partial:
             LOGGER.warning(
-                "Suppressed likely STT context-echo hallucination for %s: %.120r",
+                "Trimmed likely STT trailing keyword-echo hallucination for %s: %.120r -> %.120r",
                 self.model_id,
                 text,
+                trimmed,
             )
-        return ""
+        return trimmed
 
     @override
     async def _async_build_prewarm_payload(
@@ -514,7 +637,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 self.model_id,
             )
             return None
-        return PrewarmPayload(system_prompt=self._resolve_batch_prompt() or "")
+        return PrewarmPayload(system_prompt=self._resolve_context_prompt() or "")
 
     def _can_use_realtime(self, metadata: stt.SpeechMetadata) -> bool:
         return (
@@ -541,15 +664,17 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         yielded_final = False
 
         try:
-            prompt = self._resolve_prompt()
             keywords = self._resolve_keywords()
+            prompt, uses_keywords = self._resolve_prompt(keywords)
+            combined_prompt = self._combine_context_prompt(
+                prompt, keywords, prompt_uses_keywords=uses_keywords
+            )
             async for event in client.stream_transcription(
                 self.model_id,
                 stream,
                 sample_rate=metadata.sample_rate.value,
                 language=self._resolve_language(metadata),
-                prompt=prompt,
-                keywords=keywords,
+                prompt=combined_prompt,
                 delay=delay,
             ):
                 if event.kind == "partial":
@@ -609,15 +734,17 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             content_type = f"audio/{metadata.format.value}"
 
         try:
-            prompt = self._resolve_prompt()
             keywords = self._resolve_keywords()
+            prompt, uses_keywords = self._resolve_prompt(keywords)
             text = await self.entry.runtime_data.client.transcribe_audio(
                 self.model_id,
                 upload_bytes,
                 filename=filename,
                 content_type=content_type,
                 language=self._resolve_language(metadata),
-                prompt=self._combine_batch_prompt(prompt, keywords),
+                prompt=self._combine_context_prompt(
+                    prompt, keywords, prompt_uses_keywords=uses_keywords
+                ),
             )
         except (RadianceError, HomeAssistantError) as err:
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)

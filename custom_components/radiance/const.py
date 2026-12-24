@@ -125,7 +125,7 @@ CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
 CONF_STT_PRESEED_TARGETS: Final = "preseed_targets"
 DEFAULT_STT_STREAMING: Final = True
-DEFAULT_STT_DELAY: Final = "low"
+DEFAULT_STT_DELAY: Final = "medium"
 STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
     "minimal",
     "low",
