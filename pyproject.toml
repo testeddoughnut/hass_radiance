@@ -1,6 +1,6 @@
 [project]
 name = "hass-radiance"
-version = "0.1.0"
+version = "0.1.2"
 description = "Multipurpose Radiance inference server integration for Home Assistant"
 readme = "README.md"
 license = { text = "Apache-2.0" }
