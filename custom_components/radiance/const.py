@@ -58,6 +58,7 @@ CONF_REASONING_EFFORT: Final = "reasoning_effort"
 CONF_REASONING_MAX_TOKENS: Final = "reasoning_max_tokens"
 CONF_PARALLEL_TOOL_CALLS: Final = "parallel_tool_calls"
 CONF_SEND_SESSION_ID: Final = "send_session_id"
+CONF_CONTINUE_CONVERSATION: Final = "continue_conversation"
 CONF_PREWARM_MODE: Final = "prewarm_mode"
 
 # Thinking mode options
@@ -114,12 +115,20 @@ DEFAULT_TTS_STREAMING: Final = True
 DEFAULT_TTS_SPEED: Final = 1.0
 
 # STT options
+CONF_STT_LANGUAGE_MODE: Final = "language_mode"
+STT_LANGUAGE_MODE_AUTO: Final = "auto"
+STT_LANGUAGE_MODE_PIPELINE: Final = "pipeline"
+STT_LANGUAGE_MODE_CUSTOM: Final = "custom"
+DEFAULT_STT_LANGUAGE_MODE: Final = STT_LANGUAGE_MODE_AUTO
 CONF_STT_PROMPT: Final = "prompt"
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
 CONF_STT_PRESEED_EXPOSED_ENTITIES: Final = "preseed_exposed_entities"
-CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
+CONF_STT_PRESEED_FLOORS: Final = "preseed_floors"
+CONF_STT_PRESEED_AREAS: Final = "preseed_areas"
 CONF_STT_PRESEED_PERSONS: Final = "preseed_persons"
+# Legacy boolean key retained for backwards-compatible migration
+CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
 DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "low"
 STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
@@ -129,14 +138,12 @@ STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
     "high",
     "xhigh",
 )
-DEFAULT_STT_PRESEED_EXPOSED_ENTITIES: Final = False
-DEFAULT_STT_PRESEED_AREAS_FLOORS: Final = False
-DEFAULT_STT_PRESEED_PERSONS: Final = False
 
 # Conversation / LLM defaults
 DEFAULT_MAX_HISTORY: Final = 20
 DEFAULT_PARALLEL_TOOL_CALLS: Final = True
 DEFAULT_SEND_SESSION_ID: Final = True
+DEFAULT_CONTINUE_CONVERSATION: Final = True
 DEFAULT_PREWARM_MODE: Final = PREWARM_MODE_OFF
 MAX_TOOL_ITERATIONS: Final = 10
 

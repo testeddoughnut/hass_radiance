@@ -25,7 +25,7 @@ from custom_components.radiance.const import (
     SUBENTRY_AI_TASK_EVALUATE,
 )
 
-from .conftest import setup_radiance_entry
+from .conftest import StaticTestAPI, setup_radiance_entry
 from .mock_radiance import DEFAULT_PNG_B64
 
 if TYPE_CHECKING:
@@ -246,7 +246,7 @@ async def test_ai_task_prefix_cache_prewarm_and_service(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
     """AI Task chat models support prefix-cache pre-warming and warm_cache service."""
-    api = llm.StaticAPI(
+    api = StaticTestAPI(
         hass=hass,
         id="task_test_api",
         name="Task Test API",

@@ -8,7 +8,12 @@ from homeassistant.components import conversation, intent as intent_comp
 from homeassistant.const import CONF_LLM_HASS_API, CONF_PROMPT, MATCH_ALL
 from homeassistant.helpers import entity_registry as er, llm
 
-from .const import DOMAIN, SUBENTRY_CONVERSATION
+from .const import (
+    CONF_CONTINUE_CONVERSATION,
+    DEFAULT_CONTINUE_CONVERSATION,
+    DOMAIN,
+    SUBENTRY_CONVERSATION,
+)
 from .entity import (
     PrewarmPayload,
     RadiancePrewarmEntity,
@@ -167,4 +172,9 @@ class RadianceConversationEntity(
             return err.as_conversation_result()
 
         await self._async_handle_chat_log(chat_log)
-        return conversation.async_get_result_from_chat_log(user_input, chat_log)
+        result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        if not bool(
+            options.get(CONF_CONTINUE_CONVERSATION, DEFAULT_CONTINUE_CONVERSATION)
+        ):
+            result.continue_conversation = False
+        return result

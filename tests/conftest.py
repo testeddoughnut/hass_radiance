@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from homeassistant.helpers import (
     frame,
     issue_registry as ir,
     label_registry as lr,
+    llm,
     translation,
 )
 from homeassistant.setup import async_setup_component
@@ -40,6 +42,24 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(slots=True, kw_only=True)
+class StaticTestAPI(llm.API):
+    """Minimal llm.API implementation compatible with all HA 2026.12+ releases."""
+
+    api_prompt: str
+    tools: list[llm.Tool] = field(default_factory=list)
+
+    async def async_get_api_instance(
+        self, llm_context: llm.LLMContext
+    ) -> llm.APIInstance:
+        return llm.APIInstance(
+            api=self,
+            api_prompt=self.api_prompt,
+            llm_context=llm_context,
+            tools=self.tools,
+        )
 
 
 def create_config_entry(

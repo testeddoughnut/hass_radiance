@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
+import re
 from typing import TYPE_CHECKING, override
 
 from homeassistant.components import conversation, stt
@@ -22,16 +24,20 @@ from .const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_LANGUAGE_MODE,
+    CONF_STT_PRESEED_AREAS,
     CONF_STT_PRESEED_AREAS_FLOORS,
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     DEFAULT_STT_DELAY,
-    DEFAULT_STT_PRESEED_AREAS_FLOORS,
-    DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
-    DEFAULT_STT_PRESEED_PERSONS,
+    DEFAULT_STT_LANGUAGE_MODE,
     DEFAULT_STT_STREAMING,
     LOGGER,
+    STT_LANGUAGE_MODE_AUTO,
+    STT_LANGUAGE_MODE_CUSTOM,
+    STT_LANGUAGE_MODE_PIPELINE,
     SUBENTRY_STT,
 )
 from .entity import PrewarmPayload, RadiancePrewarmEntity
@@ -78,6 +84,110 @@ SUPPORTED_LANGUAGES: list[str] = [
     "vi-VN",
     "zh-CN",
 ]
+
+
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_MIN_PROMPT_ECHO_WORDS = 4
+_MIN_CONTEXT_SLICE_WORDS = 6
+_MIN_ORDERED_KEYWORD_HITS = 3
+_MIN_ORDERED_KEYWORD_WORDS = 4
+_ECHO_MATCH_RATIO = 0.85
+_CONTEXT_SPAN_RATIO = 0.70
+
+
+def _normalize_words(text: str) -> list[str]:
+    """Return lowercased word tokens for context-echo comparison."""
+    return _WORD_RE.findall(text.casefold())
+
+
+def _ordered_keyword_coverage(
+    transcript_words: list[str],
+    keyword_word_lists: list[list[str]],
+) -> tuple[int, int]:
+    """Count distinct keywords matched in sent order and transcript words covered."""
+    hits = 0
+    covered = 0
+    t_idx = 0
+    t_len = len(transcript_words)
+    for kw_words in keyword_word_lists:
+        k_len = len(kw_words)
+        if k_len == 0 or t_idx + k_len > t_len:
+            continue
+        for pos in range(t_idx, t_len - k_len + 1):
+            if transcript_words[pos : pos + k_len] == kw_words:
+                hits += 1
+                covered += k_len
+                t_idx = pos + k_len
+                break
+    return hits, covered
+
+
+def _is_context_echo(
+    text: str,
+    *,
+    prompt: str | None,
+    keywords: list[str] | None,
+) -> bool:
+    """Return True if a transcript looks like a verbatim/slice echo of sent context."""
+    transcript_words = _normalize_words(text)
+    if not transcript_words:
+        return False
+
+    prompt_words = _normalize_words(prompt) if prompt else []
+    kw_word_lists = [
+        words for kw in (keywords or ()) if (words := _normalize_words(kw))
+    ]
+    kw_flat_words = [w for words in kw_word_lists for w in words]
+
+    # 1. Exact/near-exact echo or long slice of a custom context prompt
+    if len(prompt_words) >= _MIN_PROMPT_ECHO_WORDS:
+        matcher = SequenceMatcher(None, transcript_words, prompt_words, autojunk=False)
+        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
+        matched = sum(b.size for b in blocks)
+        t_ratio = matched / len(transcript_words)
+        p_ratio = matched / len(prompt_words)
+        if t_ratio >= _ECHO_MATCH_RATIO and p_ratio >= _ECHO_MATCH_RATIO:
+            return True
+        if len(transcript_words) >= _MIN_CONTEXT_SLICE_WORDS and blocks:
+            span = (blocks[-1].b + blocks[-1].size) - blocks[0].b
+            if (
+                t_ratio >= _ECHO_MATCH_RATIO
+                and span > 0
+                and matched / span >= _CONTEXT_SPAN_RATIO
+            ):
+                return True
+
+    # 2. Ordered keyword-list dump (catches full, truncated, or slightly gapped echoes)
+    hits = 0
+    if kw_word_lists and len(transcript_words) >= _MIN_ORDERED_KEYWORD_WORDS:
+        hits, covered = _ordered_keyword_coverage(transcript_words, kw_word_lists)
+        if (
+            hits >= _MIN_ORDERED_KEYWORD_HITS
+            and covered / len(transcript_words) >= _ECHO_MATCH_RATIO
+        ):
+            return True
+
+    # 3. Contiguous slice across combined prompt + keywords (handles minor word drift)
+    context_words = prompt_words + kw_flat_words
+    if len(transcript_words) >= _MIN_CONTEXT_SLICE_WORDS and context_words:
+        matcher = SequenceMatcher(None, transcript_words, context_words, autojunk=False)
+        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
+        matched = sum(b.size for b in blocks)
+        if blocks and matched / len(transcript_words) >= _ECHO_MATCH_RATIO:
+            span = (blocks[-1].b + blocks[-1].size) - blocks[0].b
+            # If the match lies inside the keyword list rather than the prompt,
+            # require >= 3 distinct ordered keywords so short multi-device
+            # replies like "living room light and master bedroom light" pass.
+            if (
+                span > 0
+                and matched / span >= _CONTEXT_SPAN_RATIO
+                and (
+                    blocks[0].b < len(prompt_words) or hits >= _MIN_ORDERED_KEYWORD_HITS
+                )
+            ):
+                return True
+
+    return False
 
 
 def _entity_names(
@@ -180,12 +290,31 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         return [stt.AudioChannels.CHANNEL_MONO, stt.AudioChannels.CHANNEL_STEREO]
 
     def _resolve_language(self, metadata: stt.SpeechMetadata) -> str | None:
+        mode = self.subentry.data.get(CONF_STT_LANGUAGE_MODE)
         configured = self.subentry.data.get(CONF_LANGUAGE)
-        if isinstance(configured, str) and configured.strip():
-            val = configured.strip()
-            return None if val.lower() == "auto" else val
-        if metadata.language:
-            return metadata.language.split("-", 1)[0]
+        configured_clean = (
+            configured.strip()
+            if isinstance(configured, str) and configured.strip()
+            else None
+        )
+
+        # Backwards compatibility for legacy configs without language_mode
+        if mode is None:
+            if configured_clean is not None and configured_clean.lower() != "auto":
+                mode = STT_LANGUAGE_MODE_CUSTOM
+            else:
+                mode = DEFAULT_STT_LANGUAGE_MODE
+
+        if mode == STT_LANGUAGE_MODE_AUTO:
+            return None
+        if mode == STT_LANGUAGE_MODE_PIPELINE:
+            if metadata.language:
+                return metadata.language.split("-", 1)[0]
+            return None
+        if mode == STT_LANGUAGE_MODE_CUSTOM and configured_clean:
+            if configured_clean.lower() == "auto":
+                return None
+            return configured_clean.split("-", 1)[0]
         return None
 
     def _resolve_prompt(self) -> str | None:
@@ -222,75 +351,145 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 if isinstance(part, str):
                     _add(part)
 
-        preseed_persons = bool(
-            self.subentry.data.get(
-                CONF_STT_PRESEED_PERSONS, DEFAULT_STT_PRESEED_PERSONS
-            )
-        )
-        preseed_areas = bool(
-            self.subentry.data.get(
-                CONF_STT_PRESEED_AREAS_FLOORS, DEFAULT_STT_PRESEED_AREAS_FLOORS
-            )
-        )
-        preseed_entities = bool(
-            self.subentry.data.get(
-                CONF_STT_PRESEED_EXPOSED_ENTITIES,
-                DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
-            )
-        )
+        raw_persons = self.subentry.data.get(CONF_STT_PRESEED_PERSONS)
+        raw_floors = self.subentry.data.get(CONF_STT_PRESEED_FLOORS)
+        raw_areas = self.subentry.data.get(CONF_STT_PRESEED_AREAS)
+        raw_entities = self.subentry.data.get(CONF_STT_PRESEED_EXPOSED_ENTITIES)
 
-        entity_registry = (
-            er.async_get(self.hass) if (preseed_persons or preseed_entities) else None
-        )
+        # Legacy combined areas/floors boolean fallback
+        if (
+            raw_floors is None
+            and raw_areas is None
+            and self.subentry.data.get(CONF_STT_PRESEED_AREAS_FLOORS) is True
+        ):
+            raw_floors = True
+            raw_areas = True
 
-        if preseed_persons and entity_registry is not None:
-            for state in sorted(
-                self.hass.states.async_all("person"), key=lambda s: s.entity_id
-            ):
+        need_entity_reg = bool(raw_persons) or bool(raw_entities)
+        entity_registry = er.async_get(self.hass) if need_entity_reg else None
+
+        if raw_persons and entity_registry is not None:
+            if raw_persons is True:
+                person_states = sorted(
+                    self.hass.states.async_all("person"), key=lambda s: s.entity_id
+                )
+            elif isinstance(raw_persons, list):
+                person_states = [
+                    state
+                    for entity_id in sorted(
+                        {p for p in raw_persons if isinstance(p, str)}
+                    )
+                    if (state := self.hass.states.get(entity_id)) is not None
+                ]
+            else:
+                person_states = []
+            for state in person_states:
                 entry = entity_registry.async_get(state.entity_id)
                 for name in _entity_names(self.hass, state, entry):
                     _add(name)
 
-        if preseed_areas:
-            for floor in sorted(
-                fr.async_get(self.hass).async_list_floors(),
-                key=lambda f: f.floor_id,
-            ):
+        if raw_floors:
+            floor_reg = fr.async_get(self.hass)
+            if raw_floors is True:
+                floors = sorted(floor_reg.async_list_floors(), key=lambda f: f.floor_id)
+            elif isinstance(raw_floors, list):
+                floors = [
+                    floor
+                    for floor_id in sorted(
+                        {f for f in raw_floors if isinstance(f, str)}
+                    )
+                    if (floor := floor_reg.async_get_floor(floor_id)) is not None
+                ]
+            else:
+                floors = []
+            for floor in floors:
                 _add(floor.name)
                 for alias in sorted(floor.aliases):
                     _add(alias)
-            for area in sorted(
-                ar.async_get(self.hass).async_list_areas(),
-                key=lambda a: a.id,
-            ):
+
+        if raw_areas:
+            area_reg = ar.async_get(self.hass)
+            if raw_areas is True:
+                areas = sorted(area_reg.async_list_areas(), key=lambda a: a.id)
+            elif isinstance(raw_areas, list):
+                areas = [
+                    area
+                    for area_id in sorted({a for a in raw_areas if isinstance(a, str)})
+                    if (area := area_reg.async_get_area(area_id)) is not None
+                ]
+            else:
+                areas = []
+            for area in areas:
                 _add(area.name)
                 for alias in sorted(area.aliases):
                     _add(alias)
 
-        if preseed_entities and entity_registry is not None:
-            for state in sorted(
-                self.hass.states.async_all(), key=lambda s: s.entity_id
-            ):
-                if not async_should_expose(
-                    self.hass, conversation.DOMAIN, state.entity_id
-                ):
-                    continue
+        if raw_entities and entity_registry is not None:
+            if raw_entities is True:
+                entity_states = [
+                    state
+                    for state in sorted(
+                        self.hass.states.async_all(), key=lambda s: s.entity_id
+                    )
+                    if async_should_expose(
+                        self.hass, conversation.DOMAIN, state.entity_id
+                    )
+                ]
+            elif isinstance(raw_entities, list):
+                entity_states = [
+                    state
+                    for entity_id in sorted(
+                        {e for e in raw_entities if isinstance(e, str)}
+                    )
+                    if async_should_expose(self.hass, conversation.DOMAIN, entity_id)
+                    and (state := self.hass.states.get(entity_id)) is not None
+                ]
+            else:
+                entity_states = []
+            for state in entity_states:
                 entry = entity_registry.async_get(state.entity_id)
                 for name in _entity_names(self.hass, state, entry):
                     _add(name)
 
         return keywords or None
 
-    def _resolve_batch_prompt(self) -> str | None:
+    @staticmethod
+    def _combine_batch_prompt(
+        prompt: str | None,
+        keywords: list[str] | None,
+    ) -> str | None:
         """Build batch transcription prompt, matching Radiance's realtime context format."""
-        prompt = self._resolve_prompt()
-        keywords = self._resolve_keywords()
         if not keywords:
             return prompt
         kw_text = ", ".join(keywords)
         if prompt:
             return f"{prompt}\n{kw_text}"
         return kw_text
+
+    def _resolve_batch_prompt(self) -> str | None:
+        """Resolve and combine prompt and keywords for batch/prewarm use."""
+        return self._combine_batch_prompt(
+            self._resolve_prompt(), self._resolve_keywords()
+        )
+
+    def _filter_echo(
+        self,
+        text: str,
+        *,
+        prompt: str | None,
+        keywords: list[str] | None,
+        is_partial: bool = False,
+    ) -> str:
+        """Suppress transcripts that echo back the sent recognition context."""
+        if not text or not _is_context_echo(text, prompt=prompt, keywords=keywords):
+            return text
+        if not is_partial:
+            LOGGER.warning(
+                "Suppressed likely STT context-echo hallucination for %s: %.120r",
+                self.model_id,
+                text,
+            )
+        return ""
 
     @override
     async def _async_build_prewarm_payload(
@@ -335,6 +534,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         client = self.entry.runtime_data.client
         delay = str(self.subentry.data.get(CONF_STT_DELAY, DEFAULT_STT_DELAY))
         yielded_final = False
+        prompt = self._resolve_prompt()
+        keywords = self._resolve_keywords()
 
         try:
             async for event in client.stream_transcription(
@@ -342,16 +543,28 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 stream,
                 sample_rate=metadata.sample_rate.value,
                 language=self._resolve_language(metadata),
-                prompt=self._resolve_prompt(),
-                keywords=self._resolve_keywords(),
+                prompt=prompt,
+                keywords=keywords,
                 delay=delay,
             ):
                 if event.kind == "partial":
-                    yield stt.PartialSpeechResult(text=event.text)
+                    cleaned = self._filter_echo(
+                        event.text,
+                        prompt=prompt,
+                        keywords=keywords,
+                        is_partial=True,
+                    )
+                    if cleaned:
+                        yield stt.PartialSpeechResult(text=cleaned)
                 else:
                     yielded_final = True
-                    yield stt.SpeechResult(
+                    cleaned = self._filter_echo(
                         event.text,
+                        prompt=prompt,
+                        keywords=keywords,
+                    )
+                    yield stt.SpeechResult(
+                        cleaned,
                         stt.SpeechResultState.SUCCESS,
                     )
         except (RadianceError, HomeAssistantError) as err:
@@ -390,6 +603,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             filename = f"audio.{metadata.format.value}"
             content_type = f"audio/{metadata.format.value}"
 
+        prompt = self._resolve_prompt()
+        keywords = self._resolve_keywords()
         try:
             text = await self.entry.runtime_data.client.transcribe_audio(
                 self.model_id,
@@ -397,10 +612,11 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 filename=filename,
                 content_type=content_type,
                 language=self._resolve_language(metadata),
-                prompt=self._resolve_batch_prompt(),
+                prompt=self._combine_batch_prompt(prompt, keywords),
             )
         except (RadianceError, HomeAssistantError) as err:
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)
             return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
 
-        return stt.SpeechResult(text, stt.SpeechResultState.SUCCESS)
+        cleaned = self._filter_echo(text, prompt=prompt, keywords=keywords)
+        return stt.SpeechResult(cleaned, stt.SpeechResultState.SUCCESS)

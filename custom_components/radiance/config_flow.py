@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit
 
 from homeassistant import data_entry_flow
+from homeassistant.components import conversation
+from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
@@ -17,11 +19,17 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import SectionConfig, section
-from homeassistant.helpers import llm
+from homeassistant.helpers import (
+    area_registry as ar,
+    floor_registry as fr,
+    llm,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.field_visibility import ConditionOperator
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    LanguageSelector,
+    LanguageSelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -47,6 +55,7 @@ from .client import (
 from .const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
+    CONF_CONTINUE_CONVERSATION,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
     CONF_IMAGE_MODEL,
@@ -67,8 +76,11 @@ from .const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_LANGUAGE_MODE,
+    CONF_STT_PRESEED_AREAS,
     CONF_STT_PRESEED_AREAS_FLOORS,
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
@@ -78,6 +90,7 @@ from .const import (
     CONF_URL,
     CONF_VOICE,
     DEFAULT_AI_TASK_NAME,
+    DEFAULT_CONTINUE_CONVERSATION,
     DEFAULT_CONVERSATION_NAME,
     DEFAULT_ENABLE_FLEET_MONITORING,
     DEFAULT_EVALUATION_NAME,
@@ -89,10 +102,8 @@ from .const import (
     DEFAULT_SKIP_SSL_VALIDATION,
     DEFAULT_SPLIT_GRANULARITY,
     DEFAULT_STT_DELAY,
+    DEFAULT_STT_LANGUAGE_MODE,
     DEFAULT_STT_NAME,
-    DEFAULT_STT_PRESEED_AREAS_FLOORS,
-    DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
-    DEFAULT_STT_PRESEED_PERSONS,
     DEFAULT_STT_STREAMING,
     DEFAULT_TTS_NAME,
     DEFAULT_TTS_SPEED,
@@ -116,6 +127,9 @@ from .const import (
     SPLIT_GRANULARITY_NONE,
     SPLIT_GRANULARITY_SENTENCE,
     STT_DELAY_OPTIONS,
+    STT_LANGUAGE_MODE_AUTO,
+    STT_LANGUAGE_MODE_CUSTOM,
+    STT_LANGUAGE_MODE_PIPELINE,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
@@ -127,6 +141,8 @@ from .const import (
 )
 
 if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
     from . import RadianceConfigEntry
 
 _SERVER_SECTION_MAP: dict[str, tuple[str, ...]] = {
@@ -151,6 +167,7 @@ _CONVERSATION_SECTION_MAP: dict[str, tuple[str, ...]] = {
     SECTION_ADVANCED_SETTINGS: (
         CONF_PARALLEL_TOOL_CALLS,
         CONF_SEND_SESSION_ID,
+        CONF_CONTINUE_CONVERSATION,
         CONF_PREWARM_MODE,
     ),
 }
@@ -173,9 +190,10 @@ _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
     SECTION_RECOGNITION_CONTEXT: (
         CONF_STT_PROMPT,
         CONF_STT_KEYWORDS,
-        CONF_STT_PRESEED_EXPOSED_ENTITIES,
-        CONF_STT_PRESEED_AREAS_FLOORS,
         CONF_STT_PRESEED_PERSONS,
+        CONF_STT_PRESEED_FLOORS,
+        CONF_STT_PRESEED_AREAS,
+        CONF_STT_PRESEED_EXPOSED_ENTITIES,
     ),
 }
 
@@ -310,6 +328,107 @@ def _stt_delay_selector() -> SelectSelector:
             options=list(STT_DELAY_OPTIONS),
             mode=SelectSelectorMode.DROPDOWN,
             translation_key="stt_delay",
+        )
+    )
+
+
+def _stt_language_mode_selector() -> SelectSelector:
+    """Return the STT language resolution mode selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                STT_LANGUAGE_MODE_AUTO,
+                STT_LANGUAGE_MODE_PIPELINE,
+                STT_LANGUAGE_MODE_CUSTOM,
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="stt_language_mode",
+        )
+    )
+
+
+def _stt_language_selector(
+    models: list[ModelCard],
+    selected_model: str | None,
+) -> LanguageSelector:
+    """Return a LanguageSelector, narrowed to model-reported languages if known."""
+    if selected_model:
+        for card in models:
+            if (
+                card.id == selected_model
+                and card.capabilities.audio_transcription_languages
+            ):
+                return LanguageSelector(
+                    LanguageSelectorConfig(
+                        languages=sorted(
+                            card.capabilities.audio_transcription_languages
+                        )
+                    )
+                )
+    return LanguageSelector()
+
+
+def _disambiguated_entity_options(
+    items: list[tuple[str, str]],
+) -> list[SelectOptionDict]:
+    """Build SelectOptionDicts sorted by label, appending ID when names collide."""
+    counts: dict[str, int] = {}
+    for _, name in items:
+        key = name.casefold()
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        SelectOptionDict(
+            value=item_id,
+            label=f"{name} ({item_id})" if counts[name.casefold()] > 1 else name,
+        )
+        for item_id, name in sorted(items, key=lambda p: (p[1].casefold(), p[0]))
+    ]
+
+
+def _person_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
+    """Return selectable options for Home Assistant person entities."""
+    items = [
+        (state.entity_id, " ".join(state.name.split()) or state.entity_id)
+        for state in hass.states.async_all("person")
+    ]
+    return _disambiguated_entity_options(items)
+
+
+def _floor_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
+    """Return selectable options for Home Assistant floors."""
+    items = [
+        (floor.floor_id, " ".join(floor.name.split()) or floor.floor_id)
+        for floor in fr.async_get(hass).async_list_floors()
+    ]
+    return _disambiguated_entity_options(items)
+
+
+def _area_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
+    """Return selectable options for Home Assistant areas."""
+    items = [
+        (area.id, " ".join(area.name.split()) or area.id)
+        for area in ar.async_get(hass).async_list_areas()
+    ]
+    return _disambiguated_entity_options(items)
+
+
+def _exposed_entity_select_options(hass: HomeAssistant) -> list[SelectOptionDict]:
+    """Return selectable options for entities exposed to Assist."""
+    items = [
+        (state.entity_id, " ".join(state.name.split()) or state.entity_id)
+        for state in hass.states.async_all()
+        if async_should_expose(hass, conversation.DOMAIN, state.entity_id)
+    ]
+    return _disambiguated_entity_options(items)
+
+
+def _preseed_select_selector(options: list[SelectOptionDict]) -> SelectSelector:
+    """Return a multi-select dropdown for STT recognition keyword preseeding."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=options,
+            multiple=True,
+            mode=SelectSelectorMode.DROPDOWN,
         )
     )
 
@@ -709,6 +828,7 @@ class _BaseLLMSubentryFlow(_BaseRadianceSubentryFlow):
         *,
         include_session_id: bool,
         include_parallel_tools: bool,
+        include_continue_conversation: bool = False,
     ) -> section:
         """Build the collapsed tools, caching, and session settings section."""
         fields: dict[Any, Any] = {}
@@ -721,6 +841,13 @@ class _BaseLLMSubentryFlow(_BaseRadianceSubentryFlow):
         if include_session_id:
             fields[
                 probatio.Required(CONF_SEND_SESSION_ID, default=DEFAULT_SEND_SESSION_ID)
+            ] = BooleanSelector()
+        if include_continue_conversation:
+            fields[
+                probatio.Required(
+                    CONF_CONTINUE_CONVERSATION,
+                    default=DEFAULT_CONTINUE_CONVERSATION,
+                )
             ] = BooleanSelector()
         fields[probatio.Required(CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE)] = (
             _prewarm_mode_selector()
@@ -819,6 +946,7 @@ class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
                 ): self._build_advanced_settings_section(
                     include_session_id=True,
                     include_parallel_tools=True,
+                    include_continue_conversation=True,
                 ),
             }
         )
@@ -1256,6 +1384,33 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
     ) -> SubentryFlowResult:
         return await self.async_step_init(user_input)
 
+    @staticmethod
+    def _normalize_preseed_current(
+        current: dict[str, Any],
+        key: str,
+        valid_ids: list[str],
+    ) -> None:
+        """Migrate legacy booleans and prune stale IDs on reconfigure."""
+        raw = current.get(key)
+        if raw is True:
+            if valid_ids:
+                current[key] = list(valid_ids)
+            else:
+                current.pop(key, None)
+        elif raw is False or raw is None:
+            current.pop(key, None)
+        elif isinstance(raw, list):
+            valid_set = set(valid_ids)
+            filtered = [
+                item for item in raw if isinstance(item, str) and item in valid_set
+            ]
+            if filtered:
+                current[key] = filtered
+            else:
+                current.pop(key, None)
+        else:
+            current.pop(key, None)
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
@@ -1268,29 +1423,118 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
         except RadianceError:
             return self.async_abort(reason="cannot_connect")
 
+        person_opts = _person_select_options(self.hass)
+        floor_opts = _floor_select_options(self.hass)
+        area_opts = _area_select_options(self.hass)
+        exposed_opts = _exposed_entity_select_options(self.hass)
+
+        errors: dict[str, str] = {}
         if user_input is not None:
             data = _flatten_section_data(user_input, _STT_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
-            for opt_key in (CONF_LANGUAGE, CONF_STT_PROMPT):
-                if isinstance(data.get(opt_key), str) and not data[opt_key].strip():
-                    data.pop(opt_key, None)
-            raw_keywords = data.get(CONF_STT_KEYWORDS)
-            if isinstance(raw_keywords, list):
-                cleaned_kw = [
-                    cleaned
-                    for item in raw_keywords
-                    if isinstance(item, str) and (cleaned := item.strip())
-                ]
-                if cleaned_kw:
-                    data[CONF_STT_KEYWORDS] = cleaned_kw
+            data.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
+
+            lang_mode = data.get(CONF_STT_LANGUAGE_MODE, DEFAULT_STT_LANGUAGE_MODE)
+            raw_lang = data.get(CONF_LANGUAGE)
+            clean_lang = (
+                raw_lang.strip()
+                if isinstance(raw_lang, str) and raw_lang.strip()
+                else None
+            )
+            if lang_mode == STT_LANGUAGE_MODE_CUSTOM:
+                if clean_lang is None:
+                    errors[CONF_LANGUAGE] = "language_required"
                 else:
-                    data.pop(CONF_STT_KEYWORDS, None)
-            elif raw_keywords is not None:
-                data.pop(CONF_STT_KEYWORDS, None)
-            return self._finish_subentry(title, data)
+                    data[CONF_LANGUAGE] = clean_lang
+            else:
+                data.pop(CONF_LANGUAGE, None)
+
+            if (
+                isinstance(data.get(CONF_STT_PROMPT), str)
+                and not data[CONF_STT_PROMPT].strip()
+            ):
+                data.pop(CONF_STT_PROMPT, None)
+
+            for list_key in (
+                CONF_STT_KEYWORDS,
+                CONF_STT_PRESEED_PERSONS,
+                CONF_STT_PRESEED_FLOORS,
+                CONF_STT_PRESEED_AREAS,
+                CONF_STT_PRESEED_EXPOSED_ENTITIES,
+            ):
+                raw_list = data.get(list_key)
+                if isinstance(raw_list, list):
+                    cleaned_list = [
+                        cleaned
+                        for item in raw_list
+                        if isinstance(item, str) and (cleaned := item.strip())
+                    ]
+                    if cleaned_list:
+                        data[list_key] = cleaned_list
+                    else:
+                        data.pop(list_key, None)
+                elif raw_list is not None:
+                    data.pop(list_key, None)
+
+            if not errors:
+                return self._finish_subentry(title, data)
 
         current = self._current_data()
+        # Migrate legacy language field without explicit language_mode
+        if CONF_STT_LANGUAGE_MODE not in current:
+            raw_lang = current.get(CONF_LANGUAGE)
+            if (
+                isinstance(raw_lang, str)
+                and raw_lang.strip()
+                and raw_lang.strip().lower() != "auto"
+            ):
+                current[CONF_STT_LANGUAGE_MODE] = STT_LANGUAGE_MODE_CUSTOM
+                current[CONF_LANGUAGE] = raw_lang.strip()
+            else:
+                current[CONF_STT_LANGUAGE_MODE] = DEFAULT_STT_LANGUAGE_MODE
+                current.pop(CONF_LANGUAGE, None)
+        elif current.get(CONF_STT_LANGUAGE_MODE) != STT_LANGUAGE_MODE_CUSTOM:
+            current.pop(CONF_LANGUAGE, None)
+
+        # Migrate legacy combined areas/floors boolean into split ID lists
+        legacy_af = current.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
+        if legacy_af is True:
+            current.setdefault(CONF_STT_PRESEED_FLOORS, True)
+            current.setdefault(CONF_STT_PRESEED_AREAS, True)
+
+        self._normalize_preseed_current(
+            current, CONF_STT_PRESEED_PERSONS, [o["value"] for o in person_opts]
+        )
+        self._normalize_preseed_current(
+            current, CONF_STT_PRESEED_FLOORS, [o["value"] for o in floor_opts]
+        )
+        self._normalize_preseed_current(
+            current, CONF_STT_PRESEED_AREAS, [o["value"] for o in area_opts]
+        )
+        self._normalize_preseed_current(
+            current,
+            CONF_STT_PRESEED_EXPOSED_ENTITIES,
+            [o["value"] for o in exposed_opts],
+        )
+
         stt_opts = _model_select_options(models, "stt")
+        selected_model = (
+            user_input.get(CONF_MODEL)
+            if isinstance(user_input, dict)
+            else current.get(CONF_MODEL)
+        )
+        language_selector = _stt_language_selector(
+            models, selected_model if isinstance(selected_model, str) else None
+        )
+        # If reconfigure has a saved language outside the model's narrowed list,
+        # keep it valid by widening to the unrestricted selector.
+        saved_lang = current.get(CONF_LANGUAGE)
+        if (
+            isinstance(saved_lang, str)
+            and "languages" in language_selector.config
+            and saved_lang not in language_selector.config["languages"]
+        ):
+            language_selector = LanguageSelector()
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -1305,9 +1549,16 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
-                probatio.Optional(CONF_LANGUAGE): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.TEXT)
-                ),
+                probatio.Required(
+                    CONF_STT_LANGUAGE_MODE, default=DEFAULT_STT_LANGUAGE_MODE
+                ): _stt_language_mode_selector(),
+                data_entry_flow.Optional(
+                    CONF_LANGUAGE,
+                    visible={
+                        "field": CONF_STT_LANGUAGE_MODE,
+                        "value": STT_LANGUAGE_MODE_CUSTOM,
+                    },
+                ): language_selector,
                 probatio.Required(SECTION_STREAMING_SETTINGS): section(
                     probatio.Schema(
                         {
@@ -1335,18 +1586,18 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                                     multiple=True, type=TextSelectorType.TEXT
                                 )
                             ),
-                            probatio.Required(
-                                CONF_STT_PRESEED_EXPOSED_ENTITIES,
-                                default=DEFAULT_STT_PRESEED_EXPOSED_ENTITIES,
-                            ): BooleanSelector(),
-                            probatio.Required(
-                                CONF_STT_PRESEED_AREAS_FLOORS,
-                                default=DEFAULT_STT_PRESEED_AREAS_FLOORS,
-                            ): BooleanSelector(),
-                            probatio.Required(
-                                CONF_STT_PRESEED_PERSONS,
-                                default=DEFAULT_STT_PRESEED_PERSONS,
-                            ): BooleanSelector(),
+                            probatio.Optional(
+                                CONF_STT_PRESEED_PERSONS
+                            ): _preseed_select_selector(person_opts),
+                            probatio.Optional(
+                                CONF_STT_PRESEED_FLOORS
+                            ): _preseed_select_selector(floor_opts),
+                            probatio.Optional(
+                                CONF_STT_PRESEED_AREAS
+                            ): _preseed_select_selector(area_opts),
+                            probatio.Optional(
+                                CONF_STT_PRESEED_EXPOSED_ENTITIES
+                            ): _preseed_select_selector(exposed_opts),
                         }
                     ),
                     options=SectionConfig(collapsed=True),
@@ -1354,10 +1605,16 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
             }
         )
 
+        suggested = (
+            user_input
+            if user_input is not None
+            else _nest_section_data(current, _STT_SECTION_MAP)
+        )
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
                 probatio.Schema(schema),
-                _nest_section_data(current, _STT_SECTION_MAP),
+                suggested,
             ),
+            errors=errors,
         )

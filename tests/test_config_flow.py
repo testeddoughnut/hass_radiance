@@ -7,10 +7,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
+from homeassistant.components import conversation
+from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
 from homeassistant.data_entry_flow import FlowResultType, section
-from homeassistant.helpers import llm
+from homeassistant.helpers import (
+    area_registry as ar,
+    entity_registry as er,
+    floor_registry as fr,
+    llm,
+)
 from homeassistant.helpers.selector import (
+    LanguageSelector,
     SelectSelector,
     SelectSelectorMode,
     TemplateSelector,
@@ -22,6 +30,7 @@ from custom_components.radiance.config_flow import _model_select_options
 from custom_components.radiance.const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
+    CONF_CONTINUE_CONVERSATION,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
     CONF_IMAGE_MODEL,
@@ -40,8 +49,11 @@ from custom_components.radiance.const import (
     CONF_STREAMING,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
+    CONF_STT_LANGUAGE_MODE,
+    CONF_STT_PRESEED_AREAS,
     CONF_STT_PRESEED_AREAS_FLOORS,
     CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    CONF_STT_PRESEED_FLOORS,
     CONF_STT_PRESEED_PERSONS,
     CONF_STT_PROMPT,
     CONF_THINKING_MODE,
@@ -58,6 +70,8 @@ from custom_components.radiance.const import (
     SECTION_SPEECH_SETTINGS,
     SECTION_STREAMING_SETTINGS,
     SPLIT_GRANULARITY_CLAUSE,
+    STT_LANGUAGE_MODE_AUTO,
+    STT_LANGUAGE_MODE_CUSTOM,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
@@ -68,7 +82,7 @@ from custom_components.radiance.const import (
     THINKING_MODE_OFF,
 )
 
-from .conftest import setup_radiance_entry
+from .conftest import StaticTestAPI, setup_radiance_entry
 from .mock_radiance import MockRadianceServer, default_models
 
 if TYPE_CHECKING:
@@ -254,6 +268,7 @@ async def test_subentry_flows_all_five_types(
             SECTION_ADVANCED_SETTINGS: {
                 CONF_PARALLEL_TOOL_CALLS: True,
                 CONF_SEND_SESSION_ID: True,
+                CONF_CONTINUE_CONVERSATION: False,
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
         },
@@ -263,6 +278,7 @@ async def test_subentry_flows_all_five_types(
     assert conv_res["data"][CONF_MODEL] == "qwen4-35b"
     assert conv_res["data"][CONF_REASONING_EFFORT] == "low"
     assert conv_res["data"][CONF_REASONING_MAX_TOKENS] == 512
+    assert conv_res["data"][CONF_CONTINUE_CONVERSATION] is False
     assert conv_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     assert SECTION_REASONING_SETTINGS not in conv_res["data"]
     await hass.async_block_till_done()
@@ -363,23 +379,63 @@ async def test_subentry_flows_all_five_types(
     assert tts_res["data"][CONF_STREAMING] is True
     await hass.async_block_till_done()
 
-    # STT subentry (TemplateSelector on prompt + multi-value keywords list)
+    # STT subentry (LanguageSelector, TemplateSelector, multi-select preseed pickers)
+    floor_up = fr.async_get(hass).async_create("Upstairs")
+    area_kitchen = ar.async_get(hass).async_create("Kitchen")
+    ent_reg = er.async_get(hass)
+    lamp = ent_reg.async_get_or_create(
+        "light", "test", "lamp_cf", suggested_object_id="lamp_cf", original_name="Lamp"
+    )
+    hass.states.async_set(lamp.entity_id, "off", {"friendly_name": "Lamp"})
+    async_expose_entity(hass, conversation.DOMAIN, lamp.entity_id, True)
+    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+
     stt_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={"source": config_entries.SOURCE_USER},
     )
     assert stt_flow["type"] is FlowResultType.FORM
     stt_fields = _schema_fields(stt_flow["data_schema"])
+    assert isinstance(stt_fields[CONF_STT_LANGUAGE_MODE], SelectSelector)
+    assert isinstance(stt_fields[CONF_LANGUAGE], LanguageSelector)
     ctx_fields = _schema_fields(stt_fields[SECTION_RECOGNITION_CONTEXT].schema)
     assert isinstance(ctx_fields[CONF_STT_PROMPT], TemplateSelector)
     assert isinstance(ctx_fields[CONF_STT_KEYWORDS], TextSelector)
     assert ctx_fields[CONF_STT_KEYWORDS].config["multiple"] is True
+    for preseed_key in (
+        CONF_STT_PRESEED_PERSONS,
+        CONF_STT_PRESEED_FLOORS,
+        CONF_STT_PRESEED_AREAS,
+        CONF_STT_PRESEED_EXPOSED_ENTITIES,
+    ):
+        assert isinstance(ctx_fields[preseed_key], SelectSelector)
+        assert ctx_fields[preseed_key].config["multiple"] is True
+        assert ctx_fields[preseed_key].config["mode"] == SelectSelectorMode.DROPDOWN
+
+    # Selecting custom language mode without a language shows validation error
+    stt_err = await hass.config_entries.subentries.async_configure(
+        stt_flow["flow_id"],
+        {
+            CONF_NAME: "Qwen ASR",
+            CONF_MODEL: "qwen3-asr",
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
+            SECTION_STREAMING_SETTINGS: {
+                CONF_STREAMING: True,
+                CONF_STT_DELAY: "low",
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
+            SECTION_RECOGNITION_CONTEXT: {},
+        },
+    )
+    assert stt_err["type"] is FlowResultType.FORM
+    assert stt_err["errors"][CONF_LANGUAGE] == "language_required"
 
     stt_res = await hass.config_entries.subentries.async_configure(
         stt_flow["flow_id"],
         {
             CONF_NAME: "Qwen ASR",
             CONF_MODEL: "qwen3-asr",
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
             SECTION_STREAMING_SETTINGS: {
                 CONF_STREAMING: True,
                 CONF_STT_DELAY: "low",
@@ -388,17 +444,21 @@ async def test_subentry_flows_all_five_types(
             SECTION_RECOGNITION_CONTEXT: {
                 CONF_STT_PROMPT: "Smart home",
                 CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
-                CONF_STT_PRESEED_EXPOSED_ENTITIES: True,
-                CONF_STT_PRESEED_AREAS_FLOORS: True,
-                CONF_STT_PRESEED_PERSONS: True,
+                CONF_STT_PRESEED_PERSONS: ["person.kathryn"],
+                CONF_STT_PRESEED_FLOORS: [floor_up.floor_id],
+                CONF_STT_PRESEED_AREAS: [area_kitchen.id],
+                CONF_STT_PRESEED_EXPOSED_ENTITIES: [lamp.entity_id],
             },
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
+    assert stt_res["data"][CONF_STT_LANGUAGE_MODE] == STT_LANGUAGE_MODE_AUTO
+    assert CONF_LANGUAGE not in stt_res["data"]
     assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom"]
-    assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] is True
-    assert stt_res["data"][CONF_STT_PRESEED_AREAS_FLOORS] is True
-    assert stt_res["data"][CONF_STT_PRESEED_PERSONS] is True
+    assert stt_res["data"][CONF_STT_PRESEED_PERSONS] == ["person.kathryn"]
+    assert stt_res["data"][CONF_STT_PRESEED_FLOORS] == [floor_up.floor_id]
+    assert stt_res["data"][CONF_STT_PRESEED_AREAS] == [area_kitchen.id]
+    assert stt_res["data"][CONF_STT_PRESEED_EXPOSED_ENTITIES] == [lamp.entity_id]
     assert stt_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
 
@@ -484,7 +544,7 @@ async def test_llm_api_admin_labels_and_stale_pruning(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
     """Admin-only LLM APIs are tagged '(Admin)' and removed APIs are pruned."""
-    user_api = llm.StaticAPI(
+    user_api = StaticTestAPI(
         hass=hass,
         id="assist_custom",
         name="Device control",
@@ -492,7 +552,7 @@ async def test_llm_api_admin_labels_and_stale_pruning(
         tools=[],
         requires_admin=False,
     )
-    admin_api = llm.StaticAPI(
+    admin_api = StaticTestAPI(
         hass=hass,
         id="ha_admin_custom",
         name="Home Assistant",
@@ -573,6 +633,7 @@ async def test_field_visibility_strips_hidden_dependent_fields(
             SECTION_ADVANCED_SETTINGS: {
                 CONF_PARALLEL_TOOL_CALLS: True,
                 CONF_SEND_SESSION_ID: True,
+                CONF_CONTINUE_CONVERSATION: True,
                 CONF_PREWARM_MODE: PREWARM_MODE_OFF,
             },
         },
@@ -583,7 +644,7 @@ async def test_field_visibility_strips_hidden_dependent_fields(
     assert CONF_REASONING_MAX_TOKENS not in conv_res["data"]
     await hass.async_block_till_done()
 
-    # STT streaming disabled -> strips stt.delay
+    # STT streaming disabled -> strips stt.delay; auto language_mode -> strips language
     stt_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={"source": config_entries.SOURCE_USER},
@@ -593,19 +654,84 @@ async def test_field_visibility_strips_hidden_dependent_fields(
         {
             CONF_NAME: "Batch STT",
             CONF_MODEL: "qwen3-asr",
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
             CONF_LANGUAGE: "en",
             SECTION_STREAMING_SETTINGS: {
                 CONF_STREAMING: False,
                 CONF_STT_DELAY: "xhigh",
                 CONF_PREWARM_MODE: PREWARM_MODE_OFF,
             },
-            SECTION_RECOGNITION_CONTEXT: {
-                CONF_STT_PRESEED_EXPOSED_ENTITIES: False,
-                CONF_STT_PRESEED_AREAS_FLOORS: False,
-                CONF_STT_PRESEED_PERSONS: False,
-            },
+            SECTION_RECOGNITION_CONTEXT: {},
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
     assert stt_res["data"][CONF_STREAMING] is False
     assert CONF_STT_DELAY not in stt_res["data"]
+    assert CONF_LANGUAGE not in stt_res["data"]
+
+
+async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Reconfiguring legacy STT entries migrates booleans and prunes stale IDs."""
+    floor_main = fr.async_get(hass).async_create("Main")
+    area_office = ar.async_get(hass).async_create("Office")
+    hass.states.async_set("person.david", "home", {"friendly_name": "David"})
+
+    entry = await setup_radiance_entry(
+        hass,
+        mock_radiance,
+        subentries_data=[
+            config_entries.ConfigSubentryData(
+                subentry_type=SUBENTRY_STT,
+                title="Legacy STT",
+                unique_id=None,
+                data={
+                    CONF_MODEL: "qwen3-asr",
+                    CONF_LANGUAGE: "en",
+                    CONF_STT_PRESEED_AREAS_FLOORS: True,
+                    CONF_STT_PRESEED_PERSONS: ["person.david", "person.deleted"],
+                },
+            )
+        ],
+    )
+    subentry_id = next(iter(entry.subentries))
+
+    reconf = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": subentry_id,
+        },
+    )
+    assert reconf["type"] is FlowResultType.FORM
+
+    # Legacy CONF_LANGUAGE="en" -> custom mode with suggested "en"
+    lang_mode_key = next(
+        k
+        for k in reconf["data_schema"].schema
+        if getattr(k, "schema", k) == CONF_STT_LANGUAGE_MODE
+    )
+    lang_key = next(
+        k
+        for k in reconf["data_schema"].schema
+        if getattr(k, "schema", k) == CONF_LANGUAGE
+    )
+    assert lang_mode_key.description == {"suggested_value": STT_LANGUAGE_MODE_CUSTOM}
+    assert lang_key.description == {"suggested_value": "en"}
+
+    # Legacy preseed_areas_floors=True expanded into floors + areas; stale person pruned
+    ctx_sec = _schema_fields(reconf["data_schema"])[SECTION_RECOGNITION_CONTEXT]
+    ctx_suggested = {
+        getattr(k, "schema", k): getattr(k, "description", None)
+        for k in ctx_sec.schema.schema
+    }
+    assert ctx_suggested[CONF_STT_PRESEED_FLOORS] == {
+        "suggested_value": [floor_main.floor_id]
+    }
+    assert ctx_suggested[CONF_STT_PRESEED_AREAS] == {
+        "suggested_value": [area_office.id]
+    }
+    assert ctx_suggested[CONF_STT_PRESEED_PERSONS] == {
+        "suggested_value": ["person.david"]
+    }

@@ -133,15 +133,17 @@
             },
             "advanced_settings": {
               "name": "Tools, caching & sessions",
-              "description": "Advanced tool calling, session tracking, and prefix-cache options.",
+              "description": "Advanced tool calling, follow-up listening, session tracking, and prefix-cache options.",
               "data": {
                 "parallel_tool_calls": "Parallel tool calls",
                 "send_session_id": "Send conversation session ID",
+                "continue_conversation": "Allow follow-up listening",
                 "prewarm_mode": "Prefix-cache pre-warming"
               },
               "data_description": {
                 "parallel_tool_calls": "Allow the model to call multiple tools in a single turn. Disable if a smaller local model struggles with parallel calls.",
                 "send_session_id": "Send Home Assistant's conversation ID to Radiance for session tracking and multimodal vision-cache reuse.",
+                "continue_conversation": "Keep Assist listening for a follow-up reply when the response ends with a question. Disable to prevent voice satellites from re-opening the microphone after rhetorical or clarifying questions.",
                 "prewarm_mode": "Pre-compute Radiance's KV prefix cache for the system prompt and tools. **When model is loaded** never wakes cold models; **Always** wakes the model on startup or server restart."
               }
             }
@@ -337,6 +339,9 @@
         "user": "Add STT engine",
         "reconfigure": "Reconfigure STT engine"
       },
+      "error": {
+        "language_required": "Select a language when using specific language mode."
+      },
       "step": {
         "init": {
           "title": "Radiance Speech-to-Text",
@@ -344,12 +349,14 @@
           "data": {
             "name": "Name",
             "model": "Transcription model",
+            "language_mode": "Language mode",
             "language": "Language"
           },
           "data_description": {
             "name": "Friendly name for this STT engine.",
             "model": "Radiance speech-to-text model. Unloaded models show unknown capabilities until loaded.",
-            "language": "Optional language code (for example, en) to force transcription language. Leave blank to follow the Assist pipeline language, or enter auto for automatic detection."
+            "language_mode": "How transcription language is chosen. **Auto-detect** lets the speech model detect the spoken language and silence cleanly; **Match Assist pipeline** forces the pipeline language; **Specific language** forces a chosen language.",
+            "language": "Specific language to force for transcription. Forcing a language may reduce silence rejection on some speech models."
           },
           "sections": {
             "streaming_settings": {
@@ -372,16 +379,18 @@
               "data": {
                 "prompt": "Context prompt",
                 "keywords": "Custom keywords",
-                "preseed_exposed_entities": "Preseed exposed device and entity names",
-                "preseed_areas_floors": "Preseed area and floor names",
-                "preseed_persons": "Preseed person names"
+                "preseed_persons": "Persons",
+                "preseed_floors": "Floors",
+                "preseed_areas": "Areas",
+                "preseed_exposed_entities": "Exposed entities"
               },
               "data_description": {
                 "prompt": "Optional context or spelling hints sent to the speech model. Supports Home Assistant Jinja templates; avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
                 "keywords": "Specific names, places, or terms to bias transcription toward.",
-                "preseed_exposed_entities": "Automatically include names and aliases of entities exposed to Assist as recognition keywords.",
-                "preseed_areas_floors": "Automatically include Home Assistant area and floor names and aliases as recognition keywords.",
-                "preseed_persons": "Automatically include Home Assistant person names as recognition keywords."
+                "preseed_persons": "Select Home Assistant persons whose names and aliases are included as recognition keywords.",
+                "preseed_floors": "Select Home Assistant floors whose names and aliases are included as recognition keywords.",
+                "preseed_areas": "Select Home Assistant areas whose names and aliases are included as recognition keywords.",
+                "preseed_exposed_entities": "Select Assist-exposed entities whose names and aliases are included as recognition keywords. Keeping this list focused reduces silence hallucinations."
               }
             }
           }
@@ -432,6 +441,13 @@
         "medium": "Medium",
         "high": "High",
         "xhigh": "Very high"
+      }
+    },
+    "stt_language_mode": {
+      "options": {
+        "auto": "Auto-detect",
+        "pipeline": "Match Assist pipeline",
+        "custom": "Specific language"
       }
     },
     "image_size": {

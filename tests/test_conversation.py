@@ -12,6 +12,7 @@ from homeassistant.helpers import llm
 import probatio
 
 from custom_components.radiance.const import (
+    CONF_CONTINUE_CONVERSATION,
     CONF_MODEL,
     CONF_PREWARM_MODE,
     CONF_REASONING_EFFORT,
@@ -25,7 +26,7 @@ from custom_components.radiance.const import (
     THINKING_MODE_EFFORT,
 )
 
-from .conftest import setup_radiance_entry
+from .conftest import StaticTestAPI, setup_radiance_entry
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -95,7 +96,7 @@ async def test_conversation_streamed_tool_calling_loop(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
     tool = _DummyTool()
-    api = llm.StaticAPI(
+    api = StaticTestAPI(
         hass=hass,
         id="test_api",
         name="Test API",
@@ -315,3 +316,61 @@ async def test_prefix_cache_prewarm_modes_restart_and_service(
     sat_state = hass.states.get("conversation.primary_voice")
     assert sat_state is not None
     assert sat_state.attributes["cache_warm_device_id"] == "sat-device-1"
+
+
+async def test_conversation_continue_conversation_toggle(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Disabling continue_conversation suppresses follow-up listening on questions."""
+    question_chunk = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": "It's 11:47 PM. Pretty late for being up, huh?",
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    ]
+    mock_radiance.chat_response_queue = [question_chunk, question_chunk]
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_CONVERSATION,
+            title="Default Followup",
+            unique_id=None,
+            data={CONF_MODEL: "qwen4-35b"},
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_CONVERSATION,
+            title="No Followup",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen4-35b",
+                CONF_CONTINUE_CONVERSATION: False,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    res_default = await conversation.async_converse(
+        hass,
+        text="What time is it?",
+        conversation_id="conv-q1",
+        context=Context(),
+        agent_id="conversation.default_followup",
+    )
+    assert res_default.continue_conversation is True
+
+    res_disabled = await conversation.async_converse(
+        hass,
+        text="What time is it?",
+        conversation_id="conv-q2",
+        context=Context(),
+        agent_id="conversation.no_followup",
+    )
+    assert res_disabled.continue_conversation is False
