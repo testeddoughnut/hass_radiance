@@ -64,6 +64,7 @@ from .client import (
 from .const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
+    CONF_CLEAR_API_KEY,
     CONF_CONTINUE_CONVERSATION,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
@@ -229,6 +230,37 @@ STEP_USER_DATA_SCHEMA = probatio.Schema(
         ),
     }
 )
+
+
+def _build_reconfigure_schema(*, has_api_key: bool) -> probatio.Schema:
+    """Build the server reconfigure schema, offering API-key removal if stored."""
+    fields: dict[Any, Any] = {
+        probatio.Required(CONF_URL, default=DEFAULT_URL): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.URL)
+        ),
+        probatio.Optional(probatio.Secret(CONF_API_KEY)): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+    }
+    if has_api_key:
+        fields[probatio.Optional(CONF_CLEAR_API_KEY, default=False)] = BooleanSelector()
+    fields[probatio.Required(SECTION_ADVANCED_SETTINGS)] = section(
+        probatio.Schema(
+            {
+                probatio.Required(
+                    CONF_SKIP_SSL_VALIDATION,
+                    default=DEFAULT_SKIP_SSL_VALIDATION,
+                ): BooleanSelector(),
+                probatio.Required(
+                    CONF_ENABLE_FLEET_MONITORING,
+                    default=DEFAULT_ENABLE_FLEET_MONITORING,
+                ): BooleanSelector(),
+            }
+        ),
+        options=SectionConfig(collapsed=True),
+    )
+    return probatio.Schema(fields)
+
 
 STEP_REAUTH_DATA_SCHEMA = probatio.Schema(
     {
@@ -666,15 +698,18 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle reconfiguring the Radiance server connection."""
         entry = self._get_reconfigure_entry()
+        has_stored_key = bool(entry.data.get(CONF_API_KEY))
         errors: dict[str, str] = {}
         if user_input is not None:
             flat = _flatten_section_data(user_input, _SERVER_SECTION_MAP)
             submitted_api_key = (flat.get(CONF_API_KEY) or "").strip() or None
-            api_key = (
-                submitted_api_key
-                if submitted_api_key is not None
-                else entry.data.get(CONF_API_KEY)
-            )
+            clear_api_key = bool(flat.get(CONF_CLEAR_API_KEY, False))
+            if submitted_api_key is not None:
+                api_key: str | None = submitted_api_key
+            elif clear_api_key:
+                api_key = None
+            else:
+                api_key = entry.data.get(CONF_API_KEY)
             skip_ssl_validation = bool(
                 flat.get(CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION)
             )
@@ -698,7 +733,18 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
                 }
                 if api_key:
                     updated_data[CONF_API_KEY] = api_key
-                return self.async_update_reload_and_abort(entry, data=updated_data)
+
+                old_url = str(entry.data.get(CONF_URL, ""))
+                old_host = urlsplit(old_url).netloc or old_url
+                new_host = urlsplit(normalized_url).netloc or normalized_url
+                new_title = (
+                    f"Radiance ({new_host})"
+                    if entry.title == f"Radiance ({old_host})"
+                    else entry.title
+                )
+                return self.async_update_reload_and_abort(
+                    entry, title=new_title, data=updated_data
+                )
 
         if user_input is not None:
             suggested = {k: v for k, v in user_input.items() if k != CONF_API_KEY}
@@ -710,7 +756,7 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_USER_DATA_SCHEMA, suggested
+                _build_reconfigure_schema(has_api_key=has_stored_key), suggested
             ),
             errors=errors,
         )

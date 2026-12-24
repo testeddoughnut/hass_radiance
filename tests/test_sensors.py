@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_ON
+from homeassistant.helpers import device_registry as dr
 
-from custom_components.radiance.const import CONF_API_KEY
+from custom_components.radiance import async_remove_config_entry_device
+from custom_components.radiance.const import CONF_API_KEY, DOMAIN
 from custom_components.radiance.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import setup_radiance_entry
@@ -134,3 +136,65 @@ async def test_single_model_404_fleet_and_outage_recovery(
     await coordinator.async_refresh()
     assert coordinator.last_update_success is True
     assert coordinator.data.boot_generation == 1
+
+
+async def test_dynamic_fleet_sensor_recovery_and_stale_device_cleanup(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Transient /admin/fleet failure self-heals on next poll, and stale GPU devices are removable."""
+    mock_radiance.fleet_status_code = 500
+    entry = await setup_radiance_entry(hass, mock_radiance)
+    coordinator = entry.runtime_data.coordinator
+
+    # Initial poll degraded cleanly without fleet/GPU sensors
+    assert hass.states.get("sensor.radiance_test_uptime") is None
+    assert hass.states.get("sensor.gpu_0_radeon_ai_pro_r9700_vram_used") is None
+
+    # Fleet recovers and a new model + second GPU appear
+    mock_radiance.fleet_status_code = 200
+    mock_radiance.fleet["cards"].append(
+        {
+            "card": 1,
+            "name": "NVIDIA RTX 4090",
+            "vram_bytes": 24 * 1024**3,
+            "free_bytes": 20 * 1024**3,
+            "busy": 0.1,
+            "temp_c": 45.0,
+        }
+    )
+    mock_radiance.models.append(
+        {
+            "id": "breeze-tts",
+            "object": "model",
+            "owned_by": "radiance",
+            "state": "cold",
+        }
+    )
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.radiance_test_uptime") is not None
+    assert hass.states.get("sensor.gpu_0_radeon_ai_pro_r9700_vram_used") is not None
+    assert hass.states.get("sensor.gpu_1_nvidia_rtx_4090_vram_used") is not None
+    assert hass.states.get("sensor.radiance_test_model_breeze_tts") is not None
+
+    dev_reg = dr.async_get(hass)
+    devices_by_ident = {
+        ident: dev
+        for dev in dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+        for ident in dev.identifiers
+    }
+    gpu1_dev = devices_by_ident.get((DOMAIN, f"{entry.entry_id}_card_1"))
+    assert gpu1_dev is not None
+    assert gpu1_dev.manufacturer == "NVIDIA"
+    server_dev = devices_by_ident.get((DOMAIN, entry.entry_id))
+    assert server_dev is not None
+
+    # Active server and present GPU 1 cannot be removed
+    assert await async_remove_config_entry_device(hass, entry, server_dev) is False
+    assert await async_remove_config_entry_device(hass, entry, gpu1_dev) is False
+
+    # Once GPU 1 is removed from fleet, user can delete its stale device entry
+    mock_radiance.fleet["cards"].pop()
+    await coordinator.async_refresh()
+    assert await async_remove_config_entry_device(hass, entry, gpu1_dev) is True

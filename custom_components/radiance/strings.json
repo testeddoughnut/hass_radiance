@@ -42,11 +42,13 @@
         "description": "Update the connection or monitoring settings for your Radiance server.",
         "data": {
           "url": "Server URL",
-          "api_key": "API key"
+          "api_key": "API key",
+          "clear_api_key": "Remove stored API key"
         },
         "data_description": {
           "url": "Base address of your Radiance server, including protocol and port. Any trailing /v1 path is stripped automatically.",
-          "api_key": "Leave blank to keep the existing API key, or enter a new bearer token. Required for authentication and GPU/fleet monitoring when enabled on Radiance."
+          "api_key": "Leave blank to keep the existing API key, or enter a new bearer token. Required for authentication and GPU/fleet monitoring when enabled on Radiance.",
+          "clear_api_key": "Delete the currently saved API key when authentication has been disabled on Radiance."
         },
         "sections": {
           "advanced_settings": {
@@ -475,6 +477,9 @@
       },
       "uptime": {
         "name": "Uptime"
+      },
+      "model_state": {
+        "name": "Model {model}"
       },
       "gpu_vram_used": {
         "name": "VRAM used"

@@ -1,0 +1,65 @@
+{
+  "config": {
+    "step": {
+      "reconfigure": {
+        "sections": {
+          "advanced_settings": "mdi:cog"
+        }
+      },
+      "user": {
+        "sections": {
+          "advanced_settings": "mdi:cog"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "cache_warmed": {
+        "default": "mdi:lightning-bolt",
+        "state": {
+          "off": "mdi:lightning-bolt-outline"
+        }
+      },
+      "server_health": {
+        "default": "mdi:server-network"
+      }
+    },
+    "sensor": {
+      "gpu_busy": {
+        "default": "mdi:expansion-card"
+      },
+      "gpu_power": {
+        "default": "mdi:flash"
+      },
+      "gpu_temperature": {
+        "default": "mdi:thermometer"
+      },
+      "gpu_vram_used": {
+        "default": "mdi:memory"
+      },
+      "loaded_models": {
+        "default": "mdi:cube-outline"
+      },
+      "model_state": {
+        "default": "mdi:brain",
+        "state": {
+          "cold": "mdi:snowflake",
+          "loading": "mdi:progress-download",
+          "parked": "mdi:pause-circle-outline"
+        }
+      },
+      "requests_in_flight": {
+        "default": "mdi:swap-horizontal"
+      },
+      "uptime": {
+        "default": "mdi:timer-outline"
+      }
+    }
+  },
+  "services": {
+    "warm_cache": {
+      "service": "mdi:lightning-bolt"
+    }
+  }
+}

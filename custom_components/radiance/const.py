@@ -11,6 +11,7 @@ LOGGER: Final = logging.getLogger(__package__)
 # Server config entry keys
 CONF_URL: Final = "url"
 CONF_API_KEY: Final = "api_key"
+CONF_CLEAR_API_KEY: Final = "clear_api_key"
 CONF_SKIP_SSL_VALIDATION: Final = "skip_ssl_validation"
 CONF_ENABLE_FLEET_MONITORING: Final = "enable_fleet_monitoring"
 

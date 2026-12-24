@@ -31,6 +31,7 @@ from custom_components.radiance.config_flow import _model_select_options
 from custom_components.radiance.const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
+    CONF_CLEAR_API_KEY,
     CONF_CONTINUE_CONVERSATION,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
@@ -260,6 +261,30 @@ async def test_server_config_flow_success_reconfigure_and_errors(
     assert reauth_ok["type"] is FlowResultType.ABORT
     assert reauth_ok["reason"] == "reauth_successful"
     assert entry.data[CONF_API_KEY] == "rotated-key"
+
+    # Reconfigure with clear_api_key=True removes stored API key when server disables auth
+    mock_radiance.api_key = None
+    reconf_clear = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    clear_ok = await hass.config_entries.flow.async_configure(
+        reconf_clear["flow_id"],
+        {
+            CONF_URL: mock_radiance.base_url,
+            CONF_CLEAR_API_KEY: True,
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_SKIP_SSL_VALIDATION: False,
+                CONF_ENABLE_FLEET_MONITORING: True,
+            },
+        },
+    )
+    assert clear_ok["type"] is FlowResultType.ABORT
+    assert clear_ok["reason"] == "reconfigure_successful"
+    assert CONF_API_KEY not in entry.data
 
 
 async def test_subentry_flows_all_five_types(

@@ -216,3 +216,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: RadianceConfigEntry) ->
 async def async_update_options(hass: HomeAssistant, entry: RadianceConfigEntry) -> None:
     """Reload Radiance when entry options or subentries change."""
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant,
+    config_entry: RadianceConfigEntry,
+    device_entry: dr.DeviceEntry,
+) -> bool:
+    """Allow removing stale GPU or orphaned devices from the device registry."""
+    active_ids: set[str] = {config_entry.entry_id, *config_entry.subentries}
+    if hasattr(config_entry, "runtime_data") and config_entry.runtime_data is not None:
+        coord_data = config_entry.runtime_data.coordinator.data
+        if coord_data is not None and coord_data.fleet is not None:
+            for card in coord_data.fleet.cards:
+                active_ids.add(f"{config_entry.entry_id}_card_{card.card}")
+
+    return not any(
+        domain == DOMAIN and ident in active_ids
+        for domain, ident in device_entry.identifiers
+    )

@@ -17,6 +17,7 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -35,6 +36,22 @@ PARALLEL_UPDATES = 0
 BYTES_PER_GIB = float(1024**3)
 
 
+def _infer_gpu_manufacturer(card_name: str | None) -> str:
+    """Infer accelerator vendor from the card name reported by Radiance."""
+    if not card_name:
+        return "Radiance"
+    lowered = card_name.lower()
+    if any(k in lowered for k in ("amd", "radeon", "instinct", "gfx")):
+        return "AMD"
+    if any(
+        k in lowered for k in ("nvidia", "geforce", "rtx", "gtx", "tesla", "quadro")
+    ):
+        return "NVIDIA"
+    if any(k in lowered for k in ("intel", "arc", "xe")):
+        return "Intel"
+    return "Radiance"
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: RadianceConfigEntry,
@@ -42,25 +59,45 @@ async def async_setup_entry(
 ) -> None:
     """Set up Radiance server, GPU, and per-model state sensors."""
     coordinator = entry.runtime_data.coordinator
-    entities: list[SensorEntity] = [
-        RadianceLoadedModelsSensor(coordinator, entry),
-        RadianceInFlightSensor(coordinator, entry),
-    ]
+    async_add_entities(
+        [
+            RadianceLoadedModelsSensor(coordinator, entry),
+            RadianceInFlightSensor(coordinator, entry),
+        ]
+    )
 
-    data = coordinator.data
-    if data is not None:
+    added_uptime = False
+    added_cards: set[int] = set()
+    added_models: set[str] = set()
+
+    @callback
+    def _async_discover_dynamic_sensors() -> None:
+        nonlocal added_uptime
+        data = coordinator.data
+        new_entities: list[SensorEntity] = []
         if data.fleet is not None:
-            entities.append(RadianceUptimeSensor(coordinator, entry))
+            if not added_uptime:
+                added_uptime = True
+                new_entities.append(RadianceUptimeSensor(coordinator, entry))
             for card in data.fleet.cards:
-                entities.extend(_build_gpu_sensors(coordinator, entry, card))
+                if card.card not in added_cards:
+                    added_cards.add(card.card)
+                    new_entities.extend(_build_gpu_sensors(coordinator, entry, card))
 
-        # One state sensor per configured model (skip virtual LoRA children)
+        # One state sensor per configured base model (skip virtual LoRA children)
         for model_id, card_model in sorted(data.models.items()):
-            if card_model.parent is not None:
+            if card_model.parent is not None or model_id in added_models:
                 continue
-            entities.append(RadianceModelStateSensor(coordinator, entry, model_id))
+            added_models.add(model_id)
+            new_entities.append(RadianceModelStateSensor(coordinator, entry, model_id))
 
-    async_add_entities(entities)
+        if new_entities:
+            async_add_entities(new_entities)
+
+    _async_discover_dynamic_sensors()
+    entry.async_on_unload(
+        coordinator.async_add_listener(_async_discover_dynamic_sensors)
+    )
 
 
 def _build_gpu_sensors(
@@ -177,6 +214,8 @@ class RadianceUptimeSensor(_RadianceServerSensor):
 class RadianceModelStateSensor(_RadianceServerSensor):
     """State sensor for a configured model (cold, loading, open, parked, failed)."""
 
+    _attr_translation_key = "model_state"
+
     def __init__(
         self,
         coordinator: RadianceCoordinator,
@@ -185,7 +224,7 @@ class RadianceModelStateSensor(_RadianceServerSensor):
     ) -> None:
         super().__init__(coordinator, entry, f"model_{model_id}_state")
         self._model_id = model_id
-        self._attr_name = f"Model {model_id}"
+        self._attr_translation_placeholders = {"model": model_id}
 
     @property
     @override
@@ -255,7 +294,7 @@ class _RadianceGpuSensor(CoordinatorEntity[RadianceCoordinator], SensorEntity):
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, f"{entry.entry_id}_card_{card_index}")},
             name=f"GPU {card_index}: {card_name}" if card_name else f"GPU {card_index}",
-            manufacturer="AMD",
+            manufacturer=_infer_gpu_manufacturer(card_name),
             model=card_name or f"GPU {card_index}",
             via_device_id=entry.runtime_data.server_device_id,
         )
