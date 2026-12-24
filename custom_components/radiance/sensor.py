@@ -130,7 +130,7 @@ class RadianceLoadedModelsSensor(_RadianceServerSensor):
             for card in self.coordinator.data.models.values():
                 if card.parent is not None:
                     continue
-                by_state.setdefault(card.state or "open", []).append(card.id)
+                by_state.setdefault(card.state or "resident", []).append(card.id)
         return {"models_by_state": by_state}
 
 

@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit
 
 from homeassistant import data_entry_flow
-from homeassistant.components import conversation
-from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
@@ -61,6 +59,7 @@ from .client import (
     RadianceConnectionError,
     RadianceError,
     normalize_base_url,
+    parse_size,
 )
 from .const import (
     CONF_API_KEY,
@@ -87,11 +86,6 @@ from .const import (
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
-    CONF_STT_PRESEED_AREAS,
-    CONF_STT_PRESEED_AREAS_FLOORS,
-    CONF_STT_PRESEED_EXPOSED_ENTITIES,
-    CONF_STT_PRESEED_FLOORS,
-    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
@@ -211,14 +205,6 @@ _TARGET_KEYS: tuple[str, ...] = (
     TargetKey.DEVICE_ID,
     TargetKey.ENTITY_ID,
     TargetKey.LABEL_ID,
-)
-
-_LEGACY_PRESEED_KEYS: tuple[str, ...] = (
-    CONF_STT_PRESEED_PERSONS,
-    CONF_STT_PRESEED_FLOORS,
-    CONF_STT_PRESEED_AREAS,
-    CONF_STT_PRESEED_EXPOSED_ENTITIES,
-    CONF_STT_PRESEED_AREAS_FLOORS,
 )
 
 STEP_USER_DATA_SCHEMA = probatio.Schema(
@@ -460,63 +446,6 @@ def _default_person_entity_ids(hass: HomeAssistant) -> list[str]:
     return sorted(state.entity_id for state in hass.states.async_all("person"))
 
 
-def _migrate_legacy_preseeds(
-    hass: HomeAssistant,
-    current: dict[str, Any],
-    valid_ids: Mapping[str, set[str]],
-) -> dict[str, Any]:
-    """Convert legacy per-category STT preseed keys into a TargetSelector dict."""
-    legacy_af = current.pop(CONF_STT_PRESEED_AREAS_FLOORS, None)
-    raw_persons = current.pop(CONF_STT_PRESEED_PERSONS, None)
-    raw_floors = current.pop(CONF_STT_PRESEED_FLOORS, None)
-    raw_areas = current.pop(CONF_STT_PRESEED_AREAS, None)
-    raw_entities = current.pop(CONF_STT_PRESEED_EXPOSED_ENTITIES, None)
-
-    if legacy_af is True:
-        if raw_floors is None:
-            raw_floors = True
-        if raw_areas is None:
-            raw_areas = True
-
-    entity_ids: list[str] = []
-    if raw_persons is True:
-        entity_ids.extend(_default_person_entity_ids(hass))
-    elif isinstance(raw_persons, list):
-        entity_ids.extend(p for p in raw_persons if isinstance(p, str))
-
-    if raw_entities is True:
-        entity_ids.extend(
-            sorted(
-                state.entity_id
-                for state in hass.states.async_all()
-                if async_should_expose(hass, conversation.DOMAIN, state.entity_id)
-            )
-        )
-    elif isinstance(raw_entities, list):
-        entity_ids.extend(e for e in raw_entities if isinstance(e, str))
-
-    floor_ids: list[str] = []
-    if raw_floors is True:
-        floor_ids.extend(sorted(valid_ids[TargetKey.FLOOR_ID]))
-    elif isinstance(raw_floors, list):
-        floor_ids.extend(f for f in raw_floors if isinstance(f, str))
-
-    area_ids: list[str] = []
-    if raw_areas is True:
-        area_ids.extend(sorted(valid_ids[TargetKey.AREA_ID]))
-    elif isinstance(raw_areas, list):
-        area_ids.extend(a for a in raw_areas if isinstance(a, str))
-
-    return _clean_target_dict(
-        {
-            TargetKey.FLOOR_ID: floor_ids,
-            TargetKey.AREA_ID: area_ids,
-            TargetKey.ENTITY_ID: entity_ids,
-        },
-        valid_ids,
-    )
-
-
 def _image_size_selector() -> SelectSelector:
     """Return the AI Task image size preset selector with custom WIDTHxHEIGHT input."""
     return SelectSelector(
@@ -721,7 +650,12 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             flat = _flatten_section_data(user_input, _SERVER_SECTION_MAP)
-            api_key = (flat.get(CONF_API_KEY) or "").strip() or None
+            submitted_api_key = (flat.get(CONF_API_KEY) or "").strip() or None
+            api_key = (
+                submitted_api_key
+                if submitted_api_key is not None
+                else entry.data.get(CONF_API_KEY)
+            )
             skip_ssl_validation = bool(
                 flat.get(CONF_SKIP_SSL_VALIDATION, DEFAULT_SKIP_SSL_VALIDATION)
             )
@@ -732,6 +666,12 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
                 flat[CONF_URL], api_key, skip_ssl_validation
             )
             if not errors:
+                for existing in self._async_current_entries():
+                    if (
+                        existing.entry_id != entry.entry_id
+                        and existing.data.get(CONF_URL) == normalized_url
+                    ):
+                        return self.async_abort(reason="already_configured")
                 updated_data: dict[str, Any] = {
                     CONF_URL: normalized_url,
                     CONF_SKIP_SSL_VALIDATION: skip_ssl_validation,
@@ -741,11 +681,13 @@ class RadianceConfigFlow(ConfigFlow, domain=DOMAIN):
                     updated_data[CONF_API_KEY] = api_key
                 return self.async_update_reload_and_abort(entry, data=updated_data)
 
-        suggested = (
-            user_input
-            if user_input is not None
-            else _nest_section_data(entry.data, _SERVER_SECTION_MAP)
-        )
+        if user_input is not None:
+            suggested = {k: v for k, v in user_input.items() if k != CONF_API_KEY}
+        else:
+            suggested = _nest_section_data(
+                {k: v for k, v in entry.data.items() if k != CONF_API_KEY},
+                _SERVER_SECTION_MAP,
+            )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
@@ -994,6 +936,17 @@ class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
                 current.pop(CONF_LLM_HASS_API, None)
 
         model_opts = _model_select_options(models, "chat")
+        current_model_id = current.get(CONF_MODEL)
+        current_card = (
+            next((c for c in models if c.id == current_model_id), None)
+            if isinstance(current_model_id, str)
+            else None
+        )
+        reasoning_efforts = (
+            current_card.capabilities.reasoning_efforts
+            if current_card is not None
+            else None
+        )
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -1024,7 +977,9 @@ class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
                 ): self._build_model_settings_section(include_max_history=True),
                 probatio.Required(
                     SECTION_REASONING_SETTINGS
-                ): self._build_reasoning_settings_section(),
+                ): self._build_reasoning_settings_section(
+                    reasoning_efforts=reasoning_efforts
+                ),
                 probatio.Required(
                     SECTION_ADVANCED_SETTINGS
                 ): self._build_advanced_settings_section(
@@ -1236,21 +1191,34 @@ class RadianceAITaskSubentryFlow(_BaseLLMSubentryFlow):
         else:
             schema.update(self._build_image_fields(fixed_steps=fixed_image_steps))
 
+        errors: dict[str, str] = {}
         if user_input is not None:
             data = _flatten_section_data(user_input, section_map)
-            if self._chat_model:
-                data[CONF_CHAT_MODEL] = self._chat_model
-            if self._image_model:
-                data[CONF_IMAGE_MODEL] = self._image_model
-            self._clean_llm_data(data)
-            if data.get(CONF_IMAGE_STEPS) in (None, 0):
-                data.pop(CONF_IMAGE_STEPS, None)
+            raw_size = data.get(CONF_IMAGE_SIZE)
             if (
-                isinstance(data.get(CONF_IMAGE_SIZE), str)
-                and not data[CONF_IMAGE_SIZE].strip()
+                isinstance(raw_size, str)
+                and raw_size.strip()
+                and raw_size.strip().lower() != DEFAULT_IMAGE_SIZE
             ):
-                data.pop(CONF_IMAGE_SIZE, None)
-            return self._finish_subentry(self._title, data)
+                try:
+                    parse_size(raw_size)
+                except ValueError:
+                    errors["base"] = "invalid_image_size"
+
+            if not errors:
+                if self._chat_model:
+                    data[CONF_CHAT_MODEL] = self._chat_model
+                if self._image_model:
+                    data[CONF_IMAGE_MODEL] = self._image_model
+                self._clean_llm_data(data)
+                if data.get(CONF_IMAGE_STEPS) in (None, 0):
+                    data.pop(CONF_IMAGE_STEPS, None)
+                if (
+                    isinstance(data.get(CONF_IMAGE_SIZE), str)
+                    and not data[CONF_IMAGE_SIZE].strip()
+                ):
+                    data.pop(CONF_IMAGE_SIZE, None)
+                return self._finish_subentry(self._title, data)
 
         current = self._current_data()
         if CONF_LLM_HASS_API in current:
@@ -1260,12 +1228,18 @@ class RadianceAITaskSubentryFlow(_BaseLLMSubentryFlow):
             else:
                 current.pop(CONF_LLM_HASS_API, None)
 
+        suggested = (
+            user_input
+            if user_input is not None
+            else _nest_section_data(current, section_map)
+        )
         return self.async_show_form(
             step_id="options",
             data_schema=self.add_suggested_values_to_schema(
                 probatio.Schema(schema),
-                _nest_section_data(current, section_map),
+                suggested,
             ),
+            errors=errors,
             last_step=True,
         )
 
@@ -1356,6 +1330,10 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
         for card in models:
             if not card.capabilities.is_tts:
                 continue
+            if card.id != current_model and coordinator.is_model_open(card.id):
+                discovered = await coordinator.async_get_voices(card.id)
+                for v in discovered.all_voices:
+                    _add(v)
             for v in card.capabilities.audio_voices:
                 _add(v)
 
@@ -1484,8 +1462,6 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
         if user_input is not None:
             data = _flatten_section_data(user_input, _STT_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
-            for legacy_key in _LEGACY_PRESEED_KEYS:
-                data.pop(legacy_key, None)
 
             lang_mode = data.get(CONF_STT_LANGUAGE_MODE, DEFAULT_STT_LANGUAGE_MODE)
             raw_lang = data.get(CONF_LANGUAGE)
@@ -1553,8 +1529,6 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
             if person_ids := _default_person_entity_ids(self.hass):
                 current[CONF_STT_PRESEED_TARGETS] = {TargetKey.ENTITY_ID: person_ids}
         elif CONF_STT_PRESEED_TARGETS in current:
-            for legacy_key in _LEGACY_PRESEED_KEYS:
-                current.pop(legacy_key, None)
             cleaned_targets = _clean_target_dict(
                 current[CONF_STT_PRESEED_TARGETS], valid_ids
             )
@@ -1562,10 +1536,6 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                 current[CONF_STT_PRESEED_TARGETS] = cleaned_targets
             else:
                 current.pop(CONF_STT_PRESEED_TARGETS, None)
-        else:
-            migrated = _migrate_legacy_preseeds(self.hass, current, valid_ids)
-            if migrated:
-                current[CONF_STT_PRESEED_TARGETS] = migrated
 
         stt_opts = _model_select_options(models, "stt")
         selected_model = (

@@ -45,7 +45,6 @@ async def async_setup_entry(
 
 class RadianceConversationEntity(
     conversation.ConversationEntity,
-    conversation.AbstractConversationAgent,
     RadiancePrewarmEntity,
 ):
     """Radiance streaming conversation agent with opt-in prefix-cache pre-warming."""
@@ -71,18 +70,6 @@ class RadianceConversationEntity(
     def supported_languages(self) -> list[str] | Literal["*"]:
         """Return all languages."""
         return MATCH_ALL
-
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Register conversation agent and optional pre-warm tracking."""
-        conversation.async_set_agent(self.hass, self.entry, self)
-        await super().async_added_to_hass()
-
-    @override
-    async def async_will_remove_from_hass(self) -> None:
-        """Clean up pre-warm tasks and agent registration."""
-        await super().async_will_remove_from_hass()
-        conversation.async_unset_agent(self.hass, self.entry)
 
     def _find_default_satellite_device_id(self) -> str | None:
         """Return a timer-capable Assist satellite device_id if one exists.

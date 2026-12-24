@@ -7,8 +7,7 @@ from difflib import SequenceMatcher
 import re
 from typing import TYPE_CHECKING, Any, override
 
-from homeassistant.components import conversation, stt
-from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.components import stt
 from homeassistant.const import CONF_EXCLUDE, TargetKey
 from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import (
@@ -28,11 +27,6 @@ from .const import (
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
-    CONF_STT_PRESEED_AREAS,
-    CONF_STT_PRESEED_AREAS_FLOORS,
-    CONF_STT_PRESEED_EXPOSED_ENTITIES,
-    CONF_STT_PRESEED_FLOORS,
-    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     DEFAULT_STT_DELAY,
@@ -243,8 +237,6 @@ async def async_setup_entry(
 class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
     """Radiance Speech-to-Text entity with realtime streaming and pre-warming."""
 
-    _attr_has_entity_name = False
-
     def __init__(
         self,
         entry: RadianceConfigEntry,
@@ -252,7 +244,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
     ) -> None:
         """Initialize the STT entity."""
         super().__init__(entry, subentry, model_key=CONF_MODEL)
-        self._attr_name = subentry.title
 
     @property
     @override
@@ -373,107 +364,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         raw_targets = self.subentry.data.get(CONF_STT_PRESEED_TARGETS)
         if isinstance(raw_targets, Mapping):
             self._add_target_keywords(raw_targets, _add)
-            return keywords or None
-
-        raw_persons = self.subentry.data.get(CONF_STT_PRESEED_PERSONS)
-        raw_floors = self.subentry.data.get(CONF_STT_PRESEED_FLOORS)
-        raw_areas = self.subentry.data.get(CONF_STT_PRESEED_AREAS)
-        raw_entities = self.subentry.data.get(CONF_STT_PRESEED_EXPOSED_ENTITIES)
-
-        # Legacy combined areas/floors boolean fallback
-        if (
-            raw_floors is None
-            and raw_areas is None
-            and self.subentry.data.get(CONF_STT_PRESEED_AREAS_FLOORS) is True
-        ):
-            raw_floors = True
-            raw_areas = True
-
-        need_entity_reg = bool(raw_persons) or bool(raw_entities)
-        entity_registry = er.async_get(self.hass) if need_entity_reg else None
-
-        if raw_persons and entity_registry is not None:
-            if raw_persons is True:
-                person_states = sorted(
-                    self.hass.states.async_all("person"), key=lambda s: s.entity_id
-                )
-            elif isinstance(raw_persons, list):
-                person_states = [
-                    state
-                    for entity_id in sorted(
-                        {p for p in raw_persons if isinstance(p, str)}
-                    )
-                    if (state := self.hass.states.get(entity_id)) is not None
-                ]
-            else:
-                person_states = []
-            for state in person_states:
-                entry = entity_registry.async_get(state.entity_id)
-                for name in _entity_names(self.hass, state, entry):
-                    _add(name)
-
-        if raw_floors:
-            floor_reg = fr.async_get(self.hass)
-            if raw_floors is True:
-                floors = sorted(floor_reg.async_list_floors(), key=lambda f: f.floor_id)
-            elif isinstance(raw_floors, list):
-                floors = [
-                    floor
-                    for floor_id in sorted(
-                        {f for f in raw_floors if isinstance(f, str)}
-                    )
-                    if (floor := floor_reg.async_get_floor(floor_id)) is not None
-                ]
-            else:
-                floors = []
-            for floor in floors:
-                _add(floor.name)
-                for alias in sorted(floor.aliases):
-                    _add(alias)
-
-        if raw_areas:
-            area_reg = ar.async_get(self.hass)
-            if raw_areas is True:
-                areas = sorted(area_reg.async_list_areas(), key=lambda a: a.id)
-            elif isinstance(raw_areas, list):
-                areas = [
-                    area
-                    for area_id in sorted({a for a in raw_areas if isinstance(a, str)})
-                    if (area := area_reg.async_get_area(area_id)) is not None
-                ]
-            else:
-                areas = []
-            for area in areas:
-                _add(area.name)
-                for alias in sorted(area.aliases):
-                    _add(alias)
-
-        if raw_entities and entity_registry is not None:
-            if raw_entities is True:
-                entity_states = [
-                    state
-                    for state in sorted(
-                        self.hass.states.async_all(), key=lambda s: s.entity_id
-                    )
-                    if async_should_expose(
-                        self.hass, conversation.DOMAIN, state.entity_id
-                    )
-                ]
-            elif isinstance(raw_entities, list):
-                entity_states = [
-                    state
-                    for entity_id in sorted(
-                        {e for e in raw_entities if isinstance(e, str)}
-                    )
-                    if async_should_expose(self.hass, conversation.DOMAIN, entity_id)
-                    and (state := self.hass.states.get(entity_id)) is not None
-                ]
-            else:
-                entity_states = []
-            for state in entity_states:
-                entry = entity_registry.async_get(state.entity_id)
-                for name in _entity_names(self.hass, state, entry):
-                    _add(name)
 
         return keywords or None
 
@@ -508,10 +398,11 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             area_reg = ar.async_get(self.hass)
             for label_id in label_ids - ex_labels:
                 for ent_entry in ent_reg.entities.get_entries_for_label(label_id):
-                    if ent_entry.hidden_by is None:
+                    if ent_entry.disabled_by is None and ent_entry.hidden_by is None:
                         entity_ids.add(ent_entry.entity_id)
                 for dev_entry in dr.async_entries_for_label(dev_reg, label_id):
-                    device_ids.add(dev_entry.id)
+                    if dev_entry.disabled_by is None:
+                        device_ids.add(dev_entry.id)
                 for area_entry in area_reg.areas.get_areas_for_label(label_id):
                     area_ids.add(area_entry.id)
             for label_id in ex_labels:
@@ -647,10 +538,10 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         client = self.entry.runtime_data.client
         delay = str(self.subentry.data.get(CONF_STT_DELAY, DEFAULT_STT_DELAY))
         yielded_final = False
-        prompt = self._resolve_prompt()
-        keywords = self._resolve_keywords()
 
         try:
+            prompt = self._resolve_prompt()
+            keywords = self._resolve_keywords()
             async for event in client.stream_transcription(
                 self.model_id,
                 stream,
@@ -716,9 +607,9 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             filename = f"audio.{metadata.format.value}"
             content_type = f"audio/{metadata.format.value}"
 
-        prompt = self._resolve_prompt()
-        keywords = self._resolve_keywords()
         try:
+            prompt = self._resolve_prompt()
+            keywords = self._resolve_keywords()
             text = await self.entry.runtime_data.client.transcribe_audio(
                 self.model_id,
                 upload_bytes,

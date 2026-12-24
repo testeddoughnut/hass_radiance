@@ -124,12 +124,6 @@ CONF_STT_PROMPT: Final = "prompt"
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
 CONF_STT_PRESEED_TARGETS: Final = "preseed_targets"
-# Legacy preseed keys retained for backwards-compatible reading & migration
-CONF_STT_PRESEED_EXPOSED_ENTITIES: Final = "preseed_exposed_entities"
-CONF_STT_PRESEED_FLOORS: Final = "preseed_floors"
-CONF_STT_PRESEED_AREAS: Final = "preseed_areas"
-CONF_STT_PRESEED_PERSONS: Final = "preseed_persons"
-CONF_STT_PRESEED_AREAS_FLOORS: Final = "preseed_areas_floors"
 DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "low"
 STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
@@ -150,3 +144,4 @@ MAX_TOOL_ITERATIONS: Final = 10
 
 # Domain services
 SERVICE_WARM_CACHE: Final = "warm_cache"
+ATTR_SATELLITE_DEVICE_ID: Final = "satellite_device_id"

@@ -1,8 +1,4 @@
 warm_cache:
-  name: Warm prefix cache
-  description: >-
-    Pre-warm Radiance's KV prefix cache and linear-attention checkpoints for one
-    or more Radiance conversation, AI task, or STT entities.
   target:
     entity:
       integration: radiance
@@ -11,12 +7,7 @@ warm_cache:
         - ai_task
         - stt
   fields:
-    device_id:
-      name: Assist satellite device ID
-      description: >-
-        Optional device ID of an Assist satellite to render timer tools and area
-        context for during cache warming (used by conversation and AI task
-        entities). Defaults to the last real conversation turn's context.
+    satellite_device_id:
       required: false
       selector:
         device: {}

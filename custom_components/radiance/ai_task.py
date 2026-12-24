@@ -191,6 +191,30 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
                 return chat_model
         return None
 
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose prefix-cache attributes only when a chat model is configured."""
+        if not self._chat_model_id:
+            return {"model": self.model_id}
+        return super().extra_state_attributes
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Register for prefix-cache pre-warming only when a chat model is configured."""
+        if not self._chat_model_id:
+            await RadianceBaseLLMEntity.async_added_to_hass(self)
+            return
+        await super().async_added_to_hass()
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up pre-warm hooks if registered."""
+        if not self._chat_model_id:
+            await RadianceBaseLLMEntity.async_will_remove_from_hass(self)
+            return
+        await super().async_will_remove_from_hass()
+
     @override
     async def _async_build_prewarm_payload(
         self,
@@ -328,9 +352,10 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
                     guidance_scale=guidance,
                     caps=caps,
                 )
-        except RadianceError as err:
+        except (RadianceError, ValueError) as err:
+            msg = err.message if isinstance(err, RadianceError) else str(err)
             raise HomeAssistantError(
-                f"Radiance image generation failed: {err.message}"
+                f"Radiance image generation failed: {msg}"
             ) from err
 
         first = images[0]

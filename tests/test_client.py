@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import struct
 from typing import TYPE_CHECKING
 
@@ -288,3 +290,64 @@ async def test_stt_realtime_too_short_and_autosplit(
     events2 = [ev async for ev in client.stream_transcription("qwen3-asr", long_pcm())]
     assert events2[-1].kind == "completed"
     assert events2[-1].text == "first part second part"
+
+
+async def test_chat_stream_multibyte_utf8_split_across_chunks(
+    client: RadianceClient, mock_server: MockRadianceServer
+) -> None:
+    """Multi-byte UTF-8 characters split across SSE TCP chunks decode without corruption."""
+    payload = (
+        "data: "
+        + json.dumps(
+            {
+                "model": "qwen4-35b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Hello — café 🎉"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        + "\n\ndata: [DONE]\n\n"
+    ).encode("utf-8")
+    # Split every 1 byte to guarantee every multi-byte UTF-8 sequence is split
+    mock_server.raw_sse_chunks = [payload[i : i + 1] for i in range(len(payload))]
+
+    chunks = [
+        chunk
+        async for chunk in client.chat_completion_stream(
+            {"model": "qwen4-35b", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    ]
+    assert "".join(c.content or "" for c in chunks) == "Hello — café 🎉"
+
+
+async def test_ws_sender_exceptions_abort_without_hanging(
+    client: RadianceClient, mock_server: MockRadianceServer
+) -> None:
+    """Mid-stream exceptions in TTS/STT senders close the WS and propagate promptly."""
+
+    async def failing_text() -> AsyncGenerator[str]:
+        yield "Hello "
+        raise RuntimeError("upstream LLM failed")
+
+    async def _run_tts() -> None:
+        async for _ in client.stream_speech("ming3-tts", failing_text()):
+            pass
+
+    with pytest.raises(RuntimeError, match="upstream LLM failed"):
+        await asyncio.wait_for(_run_tts(), timeout=2.0)
+
+    async def failing_pcm() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 1600
+        raise RuntimeError("microphone disconnected")
+
+    async def _run_stt() -> None:
+        async for _ in client.stream_transcription("qwen3-asr", failing_pcm()):
+            pass
+
+    with pytest.raises(RuntimeError, match="microphone disconnected"):
+        await asyncio.wait_for(_run_stt(), timeout=2.0)

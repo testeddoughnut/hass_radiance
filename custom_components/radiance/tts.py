@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components.tts import (
@@ -34,7 +36,7 @@ from .const import (
 from .entity import RadianceBaseLLMEntity
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Mapping
 
     from homeassistant.config_entries import ConfigSubentry
     from homeassistant.core import HomeAssistant
@@ -101,7 +103,6 @@ async def async_setup_entry(
 class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
     """Radiance Text-to-Speech entity with low-latency WebSocket streaming."""
 
-    _attr_has_entity_name = False
     _attr_default_language = "en-US"
     _attr_supported_languages = SUPPORTED_LANGUAGES
     _attr_supported_options = SUPPORTED_OPTIONS
@@ -113,21 +114,60 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
     ) -> None:
         """Initialize the TTS entity."""
         super().__init__(entry, subentry, model_key=CONF_MODEL)
-        self._attr_name = subentry.title
         self._voices: list[Voice] = []
+        self._voices_fetched = False
+        self._voices_task: asyncio.Task[None] | None = None
+        self._unsub_coordinator: Callable[[], None] | None = None
         card = entry.runtime_data.coordinator.get_model_card(self.model_id)
         if card is not None and card.capabilities.audio_voices:
             self._voices = [Voice(v, v) for v in card.capabilities.audio_voices]
 
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Populate available voices from /v1/audio/voices when added."""
-        await super().async_added_to_hass()
+    async def _async_refresh_voices(self) -> None:
+        """Fetch library and built-in voices for an already-open TTS model."""
         voices = await self.entry.runtime_data.coordinator.async_get_voices(
             self.model_id
         )
+        self._voices_fetched = True
         if voices.all_voices:
             self._voices = [Voice(v, v) for v in voices.all_voices]
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Lazily fetch voices once a previously cold TTS model becomes resident."""
+        if self._voices_fetched:
+            return
+        if self._voices_task is not None and not self._voices_task.done():
+            return
+        if not self.entry.runtime_data.coordinator.is_model_open(self.model_id):
+            return
+        self._voices_task = self.entry.async_create_task(
+            self.hass,
+            self._async_refresh_voices(),
+            f"radiance_tts_voices_{self.subentry.subentry_id}",
+        )
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Populate available voices without waking cold TTS models."""
+        await super().async_added_to_hass()
+        coordinator = self.entry.runtime_data.coordinator
+        if coordinator.is_model_open(self.model_id):
+            await self._async_refresh_voices()
+        self._unsub_coordinator = coordinator.async_add_listener(
+            self._handle_coordinator_update
+        )
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up coordinator listener and any in-flight voice fetch."""
+        if self._unsub_coordinator is not None:
+            self._unsub_coordinator()
+            self._unsub_coordinator = None
+        if self._voices_task is not None and not self._voices_task.done():
+            self._voices_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._voices_task
+        await super().async_will_remove_from_hass()
 
     @property
     def _streaming_enabled(self) -> bool:

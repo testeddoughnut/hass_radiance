@@ -156,3 +156,48 @@ async def test_tts_jinja_instructions_cache_options_and_override(
         "Alert!", "en-US", {CONF_INSTRUCTIONS: "Speak urgently."}
     )
     assert mock_radiance.speech_requests[1]["instructions"] == "Speak urgently."
+
+
+async def test_tts_does_not_wake_cold_model_on_setup(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Cold TTS models must not call /v1/audio/voices during startup, only once open."""
+    for model in mock_radiance.models:
+        if model["id"] == "ming3-tts":
+            model["state"] = "cold"
+    for fm in mock_radiance.fleet["models"]:
+        if fm["id"] == "ming3-tts":
+            fm["state"] = "cold"
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Cold Voice",
+            unique_id=None,
+            data={CONF_MODEL: "ming3-tts"},
+        )
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+    assert mock_radiance.voices_requests == []
+
+    entity = hass.data[TTS_DOMAIN].get_entity("tts.cold_voice")
+    assert entity is not None
+    # Built-in voices from card capabilities are still available without waking
+    voices = entity.async_get_supported_voices("en-US")
+    assert voices is not None
+    assert [v.voice_id for v in voices] == ["US_Emma"]
+
+    # Once the model becomes resident, coordinator refresh lazily populates library voices
+    for model in mock_radiance.models:
+        if model["id"] == "ming3-tts":
+            model["state"] = "resident"
+    for fm in mock_radiance.fleet["models"]:
+        if fm["id"] == "ming3-tts":
+            fm["state"] = "resident"
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert mock_radiance.voices_requests == ["ming3-tts"]
+    voices_after = entity.async_get_supported_voices("en-US")
+    assert voices_after is not None
+    assert [v.voice_id for v in voices_after] == ["narrator", "US_Emma"]

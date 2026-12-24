@@ -51,8 +51,6 @@ from custom_components.radiance.const import (
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
-    CONF_STT_PRESEED_AREAS_FLOORS,
-    CONF_STT_PRESEED_PERSONS,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_THINKING_MODE,
@@ -209,7 +207,7 @@ async def test_server_config_flow_success_reconfigure_and_errors(
     assert ok["data"][CONF_ENABLE_FLEET_MONITORING] is False
     assert SECTION_ADVANCED_SETTINGS not in ok["data"]
 
-    # Reconfigure preserves flat storage and nests suggested values
+    # Reconfigure omits api_key from suggested values and preserves it when left blank
     entry = ok["result"]
     reconf = await hass.config_entries.flow.async_init(
         DOMAIN,
@@ -220,11 +218,17 @@ async def test_server_config_flow_success_reconfigure_and_errors(
     )
     assert reconf["type"] is FlowResultType.FORM
     assert reconf["step_id"] == "reconfigure"
+    api_key_marker = next(
+        k
+        for k in reconf["data_schema"].schema
+        if getattr(k, "schema", k) == CONF_API_KEY
+    )
+    assert getattr(api_key_marker, "description", None) is None
+
     reconf_ok = await hass.config_entries.flow.async_configure(
         reconf["flow_id"],
         {
             CONF_URL: mock_radiance.base_url,
-            CONF_API_KEY: "test-key",
             SECTION_ADVANCED_SETTINGS: {
                 CONF_SKIP_SSL_VALIDATION: False,
                 CONF_ENABLE_FLEET_MONITORING: True,
@@ -233,8 +237,28 @@ async def test_server_config_flow_success_reconfigure_and_errors(
     )
     assert reconf_ok["type"] is FlowResultType.ABORT
     assert reconf_ok["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_API_KEY] == "test-key"
     assert entry.data[CONF_SKIP_SSL_VALIDATION] is False
     assert entry.data[CONF_ENABLE_FLEET_MONITORING] is True
+
+    # Reauth updates stored API key
+    reauth = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_REAUTH,
+            "entry_id": entry.entry_id,
+        },
+    )
+    assert reauth["type"] is FlowResultType.FORM
+    assert reauth["step_id"] == "reauth_confirm"
+    mock_radiance.api_key = "rotated-key"
+    reauth_ok = await hass.config_entries.flow.async_configure(
+        reauth["flow_id"],
+        {CONF_API_KEY: "rotated-key"},
+    )
+    assert reauth_ok["type"] is FlowResultType.ABORT
+    assert reauth_ok["reason"] == "reauth_successful"
+    assert entry.data[CONF_API_KEY] == "rotated-key"
 
 
 async def test_subentry_flows_all_five_types(
@@ -347,7 +371,7 @@ async def test_subentry_flows_all_five_types(
     assert eval_res["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
 
-    # TTS subentry (TemplateSelector on instructions + discovered voice dropdown)
+    # TTS subentry (TemplateSelector on instructions + discovered library & built-in voices)
     tts_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_TTS),
         context={"source": config_entries.SOURCE_USER},
@@ -356,6 +380,7 @@ async def test_subentry_flows_all_five_types(
     tts_fields = _schema_fields(tts_flow["data_schema"])
     assert isinstance(tts_fields[CONF_INSTRUCTIONS], TemplateSelector)
     assert isinstance(tts_fields[CONF_VOICE], SelectSelector)
+    assert "narrator" in tts_fields[CONF_VOICE].config["options"]
     assert "US_Emma" in tts_fields[CONF_VOICE].config["options"]
     assert tts_fields[CONF_VOICE].config["custom_value"] is True
 
@@ -517,6 +542,14 @@ async def test_ai_task_capability_aware_options(
     assert SECTION_REASONING_SETTINGS not in img_fields
     assert CONF_LLM_HASS_API not in img_fields
 
+    # Invalid custom image size is rejected before saving
+    bad_size = await hass.config_entries.subentries.async_configure(
+        img_opts["flow_id"],
+        {CONF_IMAGE_SIZE: "not-a-size", CONF_IMAGE_STEPS: 20},
+    )
+    assert bad_size["type"] is FlowResultType.FORM
+    assert bad_size["errors"]["base"] == "invalid_image_size"
+
     img_res = await hass.config_entries.subentries.async_configure(
         img_opts["flow_id"],
         {CONF_IMAGE_SIZE: "768x768", CONF_IMAGE_STEPS: 20},
@@ -673,10 +706,10 @@ async def test_field_visibility_strips_hidden_dependent_fields(
     assert CONF_LANGUAGE not in stt_res["data"]
 
 
-async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
+async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
-    """Reconfiguring legacy STT entries migrates booleans and prunes stale IDs."""
+    """Reconfiguring STT prunes stale target IDs and allows clearing targets."""
     floor_main = fr.async_get(hass).async_create("Main")
     area_office = ar.async_get(hass).async_create("Office")
     hass.states.async_set("person.david", "home", {"friendly_name": "David"})
@@ -687,13 +720,17 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
         subentries_data=[
             config_entries.ConfigSubentryData(
                 subentry_type=SUBENTRY_STT,
-                title="Legacy STT",
+                title="Seeded STT",
                 unique_id=None,
                 data={
                     CONF_MODEL: "qwen3-asr",
+                    CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
                     CONF_LANGUAGE: "en",
-                    CONF_STT_PRESEED_AREAS_FLOORS: True,
-                    CONF_STT_PRESEED_PERSONS: ["person.david", "person.deleted"],
+                    CONF_STT_PRESEED_TARGETS: {
+                        TargetKey.FLOOR_ID: [floor_main.floor_id, "deleted_floor"],
+                        TargetKey.AREA_ID: [area_office.id],
+                        TargetKey.ENTITY_ID: ["person.david", "person.deleted"],
+                    },
                 },
             )
         ],
@@ -709,7 +746,6 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
     )
     assert reconf["type"] is FlowResultType.FORM
 
-    # Legacy CONF_LANGUAGE="en" -> custom mode with suggested "en"
     lang_mode_key = next(
         k
         for k in reconf["data_schema"].schema
@@ -723,8 +759,7 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
     assert lang_mode_key.description == {"suggested_value": STT_LANGUAGE_MODE_CUSTOM}
     assert lang_key.description == {"suggested_value": "en"}
 
-    # Legacy preseed_areas_floors=True and preseed_persons migrated into TargetSelector
-    # dict with stale person pruned.
+    # Stale floor/person IDs were pruned from TargetSelector suggested_value
     ctx_sec = _schema_fields(reconf["data_schema"])[SECTION_RECOGNITION_CONTEXT]
     ctx_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
@@ -738,7 +773,7 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
         }
     }
 
-    # Submitting with empty targets clears preseed_targets and removes legacy keys
+    # Submitting with empty targets clears preseed_targets
     cleared = await hass.config_entries.subentries.async_configure(
         reconf["flow_id"],
         {
@@ -760,8 +795,6 @@ async def test_stt_reconfigure_migrates_legacy_booleans_and_prunes_stale_ids(
     await hass.async_block_till_done()
     updated_data = entry.subentries[subentry_id].data
     assert CONF_STT_PRESEED_TARGETS not in updated_data
-    assert CONF_STT_PRESEED_AREAS_FLOORS not in updated_data
-    assert CONF_STT_PRESEED_PERSONS not in updated_data
 
     # Reopening reconfigure after clearing stays empty (does not re-add persons)
     reconf_empty = await hass.config_entries.subentries.async_init(

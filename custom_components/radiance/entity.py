@@ -13,7 +13,7 @@ import time
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import conversation
-from homeassistant.core import callback
+from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import chat_session, device_registry as dr, llm
 from homeassistant.helpers.entity import Entity
@@ -128,7 +128,9 @@ async def async_render_chat_log_prewarm(
 ) -> PrewarmPayload:
     """Render a ChatLog's system prompt and tools for prefix-cache pre-warming."""
     with (
-        chat_session.async_get_chat_session(hass) as session,
+        chat_session.async_get_chat_session(
+            hass, context=llm_context.context or Context()
+        ) as session,
         conversation.async_get_chat_log(hass, session) as chat_log,
     ):
         try:
@@ -289,14 +291,14 @@ def _trim_messages(
     messages: list[dict[str, Any]],
     max_history: int,
 ) -> list[dict[str, Any]]:
-    """Trim non-system messages to max_history without leaving orphaned tool messages."""
+    """Trim non-system messages to max_history without leaving orphaned turns."""
     if max_history <= 0 or len(messages) <= max_history + 1:
         return messages
     system_msgs = [m for m in messages[:1] if m.get("role") == "system"]
     rest = messages[len(system_msgs) :]
     trimmed = rest[-max_history:]
-    # Avoid starting history with an orphaned tool result whose assistant call was trimmed
-    while trimmed and trimmed[0].get("role") == "tool":
+    # Ensure trimmed history starts on a user turn (drops orphaned tool/assistant msgs)
+    while trimmed and trimmed[0].get("role") != "user":
         trimmed.pop(0)
     return system_msgs + trimmed
 
@@ -406,7 +408,7 @@ class RadianceBaseLLMEntity(Entity):
         allow_docs = (
             True
             if card is None or not card.capabilities.is_known
-            else (card.capabilities.documents or True)
+            else card.capabilities.documents
         )
 
         messages: list[dict[str, Any]] = []
@@ -554,6 +556,11 @@ class RadianceBaseLLMEntity(Entity):
 
             if not chat_log.unresponded_tool_results:
                 break
+        else:
+            if chat_log.unresponded_tool_results:
+                raise HomeAssistantError(
+                    f"Exceeded maximum tool call iterations ({MAX_TOOL_ITERATIONS})"
+                )
 
 
 class RadiancePrewarmEntity(RadianceBaseLLMEntity):
@@ -570,6 +577,7 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
         super().__init__(entry, subentry, model_key=model_key)
         self._last_warm_key: str | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
+        self._prewarm_lock = asyncio.Lock()
         self._unsub_coordinator: Callable[[], None] | None = None
 
     @property
@@ -634,7 +642,7 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
     def _handle_coordinator_update(self) -> None:
         """Update cache_warmed state and schedule a pre-warm check on restart/load."""
         self.async_write_ha_state()
-        if self._prewarm_mode == PREWARM_MODE_OFF:
+        if self._prewarm_mode == PREWARM_MODE_OFF or self.is_cache_warmed:
             return
         self._schedule_prewarm(delay=PREWARM_DEBOUNCE_SECONDS)
 
@@ -674,37 +682,15 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
         """
         raise NotImplementedError
 
-    async def async_warm_cache(
-        self,
-        *,
-        force: bool = False,
-        device_id: str | None = None,
-    ) -> bool:
-        """Pre-warm Radiance's KV prefix cache for this entity.
-
-        Returns True if a warm request was sent, False if skipped (e.g. cold
-        model under `when_loaded` policy, unsupported model, or already warmed
-        for the current prompt and server/model generation).
-        """
-        coordinator = self.entry.runtime_data.coordinator
-        model = self.model_id
-        mode = self._prewarm_mode
-
-        if (
-            not force
-            and mode == PREWARM_MODE_WHEN_LOADED
-            and not coordinator.is_model_open(model)
-        ):
-            return False
-
-        payload = await self._async_build_prewarm_payload(device_id=device_id)
-        if payload is None:
-            return False
-
-        coord_data = coordinator.data
-        boot_gen = coord_data.boot_generation
-        model_gen = coord_data.model_generations.get(model, (0, 0))
-        digest = hashlib.sha256(
+    @staticmethod
+    def _warm_digest(
+        boot_gen: int,
+        model_gen: tuple[int, int],
+        model: str,
+        payload: PrewarmPayload,
+    ) -> str:
+        """Return a stable digest for deduplicating identical warm requests."""
+        return hashlib.sha256(
             json_dumps(
                 {
                     "boot": boot_gen,
@@ -717,36 +703,76 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
             ).encode()
         ).hexdigest()
 
-        if not force and digest == self._last_warm_key:
-            return False
+    async def async_warm_cache(
+        self,
+        *,
+        force: bool = False,
+        device_id: str | None = None,
+    ) -> bool:
+        """Pre-warm Radiance's KV prefix cache for this entity.
 
-        started = time.perf_counter()
-        try:
-            resp = await self.entry.runtime_data.client.warm_cache(
+        Returns True if a warm request was sent, False if skipped (e.g. cold
+        model under `when_loaded` policy, unsupported model, or already warmed
+        for the current prompt and server/model generation).
+        """
+        async with self._prewarm_lock:
+            coordinator = self.entry.runtime_data.coordinator
+            model = self.model_id
+            mode = self._prewarm_mode
+            was_open = coordinator.is_model_open(model)
+
+            if not force and mode == PREWARM_MODE_WHEN_LOADED and not was_open:
+                return False
+
+            payload = await self._async_build_prewarm_payload(device_id=device_id)
+            if payload is None:
+                return False
+
+            coord_data = coordinator.data
+            boot_gen = coord_data.boot_generation
+            model_gen = coord_data.model_generations.get(model, (0, 0))
+            digest = self._warm_digest(boot_gen, model_gen, model, payload)
+
+            if not force and digest == self._last_warm_key:
+                return False
+
+            started = time.perf_counter()
+            try:
+                resp = await self.entry.runtime_data.client.warm_cache(
+                    model,
+                    payload.system_prompt,
+                    tools=payload.tools,
+                    extra_params=payload.extra_params,
+                )
+            except RadianceError as err:
+                raise HomeAssistantError(
+                    f"Failed to pre-warm Radiance prefix cache for '{model}': {err.message}"
+                ) from err
+
+            if not was_open:
+                # Waking a cold model increments its load generation on Radiance;
+                # refresh coordinator state so warm_gen tracks the loaded instance.
+                with contextlib.suppress(Exception):
+                    await coordinator.async_refresh()
+                coord_data = coordinator.data
+                boot_gen = coord_data.boot_generation
+                model_gen = coord_data.model_generations.get(model, (0, 0))
+                digest = self._warm_digest(boot_gen, model_gen, model, payload)
+
+            self._last_warm_key = digest
+            status = self._warm_status
+            status.warm_gen = (boot_gen, model_gen)
+            status.last_warmed_at = dt_util.utcnow().isoformat()
+            status.prompt_tokens = resp.usage.prompt_tokens if resp.usage else None
+            status.duration_ms = round((time.perf_counter() - started) * 1000)
+            status.device_id = payload.device_id
+            self.async_write_ha_state()
+            self.entry.runtime_data.notify_warm_update(self.subentry.subentry_id)
+            LOGGER.debug(
+                "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
+                self.entity_id,
                 model,
-                payload.system_prompt,
-                tools=payload.tools,
-                extra_params=payload.extra_params,
+                status.prompt_tokens,
+                resp.usage.cached_tokens if resp.usage else None,
             )
-        except RadianceError as err:
-            raise HomeAssistantError(
-                f"Failed to pre-warm Radiance prefix cache for '{model}': {err.message}"
-            ) from err
-
-        self._last_warm_key = digest
-        status = self._warm_status
-        status.warm_gen = (boot_gen, model_gen)
-        status.last_warmed_at = dt_util.utcnow().isoformat()
-        status.prompt_tokens = resp.usage.prompt_tokens if resp.usage else None
-        status.duration_ms = round((time.perf_counter() - started) * 1000)
-        status.device_id = payload.device_id
-        self.async_write_ha_state()
-        self.entry.runtime_data.notify_warm_update(self.subentry.subentry_id)
-        LOGGER.debug(
-            "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
-            self.entity_id,
-            model,
-            status.prompt_tokens,
-            resp.usage.cached_tokens if resp.usage else None,
-        )
-        return True
+            return True

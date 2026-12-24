@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 from typing import TYPE_CHECKING, Any
@@ -378,9 +379,10 @@ class RadianceClient:
                 timeout=self._timeout(total=None, sock_read=self._request_timeout),
             ) as resp:
                 await self._raise_for_status(resp)
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buffer = ""
                 async for raw_bytes in resp.content.iter_any():
-                    buffer += raw_bytes.decode("utf-8", errors="replace")
+                    buffer += decoder.decode(raw_bytes)
                     while "\n" in buffer:
                         line, buffer = buffer.split("\n", 1)
                         line = line.rstrip("\r")
@@ -410,6 +412,25 @@ class RadianceClient:
                                     else None,
                                 )
                             yield _parse_chat_chunk(event_obj)
+                tail = (buffer + decoder.decode(b"", final=True)).strip()
+                if tail.startswith("data:"):
+                    data_str = tail[5:].strip()
+                    if data_str and data_str != "[DONE]":
+                        with contextlib.suppress(ValueError):
+                            event_obj = json.loads(data_str)
+                            if isinstance(event_obj, dict):
+                                if isinstance(event_obj.get("error"), dict):
+                                    err = event_obj["error"]
+                                    raise RadianceError(
+                                        str(err.get("message", "Stream error")),
+                                        code=err.get("code")
+                                        if isinstance(err.get("code"), str)
+                                        else None,
+                                        error_type=err.get("type")
+                                        if isinstance(err.get("type"), str)
+                                        else None,
+                                    )
+                                yield _parse_chat_chunk(event_obj)
         except RadianceError:
             raise
         except (aiohttp.ClientError, TimeoutError) as err:
@@ -719,12 +740,24 @@ class RadianceClient:
                 f"Failed to open speech stream WebSocket at {ws_url}: {err}"
             ) from err
 
+        sender_exc: BaseException | None = None
+
         async def _send_text() -> None:
-            await ws.send_json(config_msg)
-            async for chunk in text_stream:
-                if chunk:
-                    await ws.send_json({"type": "input.text", "text": chunk})
-            await ws.send_json({"type": "input.done"})
+            nonlocal sender_exc
+            try:
+                await ws.send_json(config_msg)
+                async for chunk in text_stream:
+                    if chunk:
+                        await ws.send_json({"type": "input.text", "text": chunk})
+                await ws.send_json({"type": "input.done"})
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                sender_exc = err
+                if not ws.closed:
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                raise
 
         sender_task = asyncio.create_task(_send_text())
         header_sent = False
@@ -770,7 +803,7 @@ class RadianceClient:
                     aiohttp.WSMsgType.CLOSED,
                 ):
                     close_code = ws.close_code
-                    if close_code not in (None, 1000):
+                    if sender_exc is None and close_code not in (None, 1000):
                         raise RadianceWebSocketError(
                             f"Speech stream closed unexpectedly (code {close_code})",
                             close_code=close_code,
@@ -781,6 +814,8 @@ class RadianceClient:
                         f"Speech stream WebSocket error: {ws.exception()}"
                     )
 
+            if sender_exc is not None:
+                raise sender_exc
             # Propagate any sender failure (unless cancelled during normal close)
             if sender_task.done() and not sender_task.cancelled():
                 sender_task.result()
@@ -883,36 +918,46 @@ class RadianceClient:
         session_ready = asyncio.Event()
         commit_sent = False
         commit_skipped_too_short = False
+        sender_exc: BaseException | None = None
         fence_received = False
 
         async def _send_audio() -> None:
-            nonlocal commit_sent, commit_skipped_too_short
-            await session_ready.wait()
-            pending_byte = b""
-            total_bytes = 0
-            async for chunk in pcm_stream:
-                if not chunk:
-                    continue
-                data = pending_byte + chunk
-                if len(data) % 2:
-                    pending_byte = data[-1:]
-                    data = data[:-1]
-                else:
-                    pending_byte = b""
-                if data:
-                    total_bytes += len(data)
-                    await ws.send_bytes(data)
+            nonlocal commit_sent, commit_skipped_too_short, sender_exc
+            try:
+                await session_ready.wait()
+                pending_byte = b""
+                total_bytes = 0
+                async for chunk in pcm_stream:
+                    if not chunk:
+                        continue
+                    data = pending_byte + chunk
+                    if len(data) % 2:
+                        pending_byte = data[-1:]
+                        data = data[:-1]
+                    else:
+                        pending_byte = b""
+                    if data:
+                        total_bytes += len(data)
+                        await ws.send_bytes(data)
 
-            if total_bytes >= min_commit_bytes:
-                commit_sent = True
-                await ws.send_json({"type": "input_audio_buffer.commit"})
-                # FIFO fence: once `input_audio_buffer.cleared` arrives, every
-                # preceding `committed` event (auto-splits + final commit) has
-                # already been delivered on the server's session thread.
-                await ws.send_json({"type": "input_audio_buffer.clear"})
-            else:
-                commit_skipped_too_short = True
-                await ws.close()
+                if total_bytes >= min_commit_bytes:
+                    commit_sent = True
+                    await ws.send_json({"type": "input_audio_buffer.commit"})
+                    # FIFO fence: once `input_audio_buffer.cleared` arrives, every
+                    # preceding `committed` event (auto-splits + final commit) has
+                    # already been delivered on the server's session thread.
+                    await ws.send_json({"type": "input_audio_buffer.clear"})
+                else:
+                    commit_skipped_too_short = True
+                    await ws.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                sender_exc = err
+                if not ws.closed:
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                raise
 
         sender_task: asyncio.Task[None] | None = None
         completed_turns: list[str] = []
@@ -1044,9 +1089,14 @@ class RadianceClient:
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
-                    if not commit_skipped_too_short and ws.close_code not in (
-                        None,
-                        1000,
+                    if (
+                        not commit_skipped_too_short
+                        and sender_exc is None
+                        and ws.close_code
+                        not in (
+                            None,
+                            1000,
+                        )
                     ):
                         raise RadianceWebSocketError(
                             f"Realtime STT closed unexpectedly (code {ws.close_code})",
@@ -1058,6 +1108,8 @@ class RadianceClient:
                         f"Realtime STT WebSocket error: {ws.exception()}"
                     )
 
+            if sender_exc is not None:
+                raise sender_exc
             if sender_task.done() and not sender_task.cancelled():
                 sender_task.result()
 

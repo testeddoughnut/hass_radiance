@@ -6,14 +6,18 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_DEVICE_ID, ATTR_ENTITY_ID, Platform
+from homeassistant.const import Platform
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
     ConfigEntryNotReady,
     HomeAssistantError,
 )
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    service,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import probatio
 
@@ -25,6 +29,7 @@ from .client import (
     ServerVersion,
 )
 from .const import (
+    ATTR_SATELLITE_DEVICE_ID,
     CONF_API_KEY,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_SKIP_SSL_VALIDATION,
@@ -57,8 +62,8 @@ PLATFORMS: tuple[Platform, ...] = (
 
 WARM_CACHE_SERVICE_SCHEMA = probatio.Schema(
     {
-        probatio.Optional(ATTR_ENTITY_ID): cv.entity_ids,
-        probatio.Optional(ATTR_DEVICE_ID): str,
+        **cv.TARGET_SERVICE_FIELDS,
+        probatio.Optional(ATTR_SATELLITE_DEVICE_ID): str,
     }
 )
 
@@ -112,9 +117,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     if not hass.services.has_service(DOMAIN, SERVICE_WARM_CACHE):
 
         async def _async_handle_warm_cache(call: ServiceCall) -> None:
-            target_ids: set[str] | None = None
-            if entity_ids := call.data.get(ATTR_ENTITY_ID):
-                target_ids = set(entity_ids)
+            has_target = any(key in call.data for key in cv.TARGET_SERVICE_FIELDS)
+            target_ids: set[str] | None = (
+                await service.async_extract_entity_ids(call) if has_target else None
+            )
 
             matched: list[RadiancePrewarmEntity] = []
             for entry in hass.config_entries.async_entries(DOMAIN):
@@ -132,7 +138,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     f"No loaded Radiance pre-warmable entities matched {sorted(target_ids)}"
                 )
 
-            device_id: str | None = call.data.get(ATTR_DEVICE_ID)
+            device_id: str | None = call.data.get(ATTR_SATELLITE_DEVICE_ID)
             for entity in matched:
                 await entity.async_warm_cache(force=True, device_id=device_id)
 

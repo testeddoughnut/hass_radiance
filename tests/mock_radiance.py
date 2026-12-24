@@ -210,6 +210,7 @@ class MockRadianceServer:
 
         # Recorded requests for test assertions
         self.chat_requests: list[tuple[dict[str, Any], dict[str, str]]] = []
+        self.voices_requests: list[str] = []
         self.image_requests: list[dict[str, Any]] = []
         self.edit_requests: list[dict[str, Any]] = []
         self.systemone_requests: list[dict[str, Any]] = []
@@ -222,9 +223,11 @@ class MockRadianceServer:
 
         # Programmable behavior hooks
         self.chat_stream_chunks: list[dict[str, Any]] | None = None
+        self.raw_sse_chunks: list[bytes] | None = None
         self.chat_response_queue: list[list[dict[str, Any]]] = []
         self.chat_error: tuple[int, dict[str, Any], dict[str, str]] | None = None
         self.reject_system_only: bool = False
+        self.auto_load_on_request: bool = False
         self.speech_ws_error: str | None = None
         self.realtime_transcript: str = "turn on the kitchen lights"
         self.realtime_partials: list[tuple[str, str]] = [
@@ -328,7 +331,19 @@ class MockRadianceServer:
     async def _handle_voices(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
             return err
+        self.voices_requests.append(request.query.get("model", ""))
         return web.json_response(self.voices_payload)
+
+    def _maybe_mark_loaded(self, model_id: str) -> None:
+        if not self.auto_load_on_request:
+            return
+        for model in self.models:
+            if model.get("id") == model_id and model.get("state") != "resident":
+                model["state"] = "resident"
+        for fm in self.fleet.get("models", []):
+            if fm.get("id") == model_id and fm.get("state") != "resident":
+                fm["state"] = "resident"
+                fm["loads"] = int(fm.get("loads", 0)) + 1
 
     async def _handle_chat(self, request: web.Request) -> web.StreamResponse:
         if err := self._check_auth(request):
@@ -339,6 +354,8 @@ class MockRadianceServer:
         if self.chat_error is not None:
             status, payload, headers = self.chat_error
             return web.json_response(payload, status=status, headers=headers)
+
+        self._maybe_mark_loaded(str(body.get("model", "")))
 
         messages = body.get("messages") or []
         if (
@@ -378,6 +395,17 @@ class MockRadianceServer:
                     },
                 }
             )
+
+        if self.raw_sse_chunks is not None:
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream"},
+            )
+            await resp.prepare(request)
+            for raw_chunk in self.raw_sse_chunks:
+                await resp.write(raw_chunk)
+            await resp.write_eof()
+            return resp
 
         chunks: list[dict[str, Any]]
         if self.chat_response_queue:

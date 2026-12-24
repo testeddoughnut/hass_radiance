@@ -1,12 +1,12 @@
 # Upstream Radiance Improvement Recommendations
 
-Opportunities identified while designing `hass_radiance` against Radiance **v2.12.1**. None of these are hard blockers for `hass_radiance` (each has a clean workaround on the Home Assistant side), but addressing them upstream in Radiance would improve capability discovery, streaming voice parity, and client ergonomics across all Radiance clients.
+Opportunities identified while designing and reviewing `hass_radiance` against Radiance **v2.13.0**. None of these are hard blockers for `hass_radiance` (each has a clean workaround on the Home Assistant side), but addressing them upstream in Radiance would improve capability discovery, streaming voice parity, and client ergonomics across all Radiance clients.
 
 ---
 
 ## 1. Expose Speech Recognition (ASR) & Aligner Capabilities in `/v1/models`
 
-**Where:** `core/server/admin.cpp` (`Server::capabilities()`, lines 427–535)
+**Where:** `core/server/admin.cpp` (`Server::capabilities()`, lines 427–540)
 
 **Current behavior:**
 `Server::capabilities()` reports `audio_generation`, `image_generation`, `video_generation`, `decision`, `embedding`, `rerank`, and `classify`, but does **not** emit capability fields for ASR (`deps_.speech->transcribes()`) or forced alignment (`deps_.speech->aligns()`). In addition, ASR models like `Qwen/Qwen3-ASR-1.7B-hf` report `chat: true` alongside `audio: true`, so clients inspecting `GET /v1/models` cannot reliably distinguish ASR models from audio-input chat models or discover supported languages (even though `SpeechFormat::languages` and `deps_.mm->audio_max_samples()` are already known in C++).
@@ -25,7 +25,7 @@ Allows the STT subentry config flow to show *only* actual ASR models and dynamic
 
 ## 2. Support `language` in `WS /v1/audio/speech/stream` (`session.config`)
 
-**Where:** `core/server/speech_stream.cpp` (`kFields`, lines 185–189)
+**Where:** `core/server/speech_stream.cpp` (`kFields`, lines 192–196)
 
 **Current behavior:**
 `POST /v1/audio/speech` (`core/server/audio_gen.cpp`) accepts `"language"` for models whose template has a `{language}` slot, but `speech_stream.cpp` maintains a separate `kFields` allowlist for `session.config` that omits `"language"`. Passing `"language"` in `session.config` returns an error (`'language' is not a field of session.config`).
@@ -127,7 +127,7 @@ Makes HA's opt-in prefix-cache pre-warming cleaner, slightly faster, and univers
 
 ## 9. Answer `GET /version` Directly on `Front` in Multi-Model Fleet Mode
 
-**Where:** `core/server/front.cpp` (`Front::install_routes()`, lines 284–290)
+**Where:** `core/server/front.cpp` (`Front::install_routes()`, lines 282–290)
 
 **Current behavior:**
 On a multi-model fleet server (observed on Radiance 2.13.0), `Front::install_routes()` only handles `/v1/models`, `/models`, `/v1/models/*id`, `/health`, `/v1/health`, and `/metrics` directly. `GET /version` is forwarded to a model engine, so calling `GET /version` without `?model=` returns HTTP `400` (`"this server serves several models (...); name one with 'model'"`) — and passing a cold model would wake it.
@@ -137,5 +137,20 @@ Add `/version` to `Front`'s process-level `own` routes so `GET /version` returns
 
 **Impact on `hass_radiance`:**
 Simplifies initial server discovery and version detection when `/admin/fleet` is restricted or all models are cold.
+
+---
+
+## 10. Serve `GET /v1/audio/voices` Without Waking Cold TTS Models in Fleet Mode
+
+**Where:** `core/server/front.cpp` (`Front::install_routes()`, lines 282–306) and `core/server/audio_gen.cpp` (`Server::handle_voices()`, lines 545–570)
+
+**Current behavior:**
+`GET /v1/audio/voices?model=<id>` is not handled directly by `Front::own[]`; it is forwarded through `Front::forward()` → `lease()`, which loads a cold or parked TTS model into VRAM solely to list voice names (and can evict another model). However, library voices come from the configured `voice_dir` directory and built-in voices are already cached on the model card's `capabilities.audio_voices`.
+
+**Recommendation:**
+Answer `GET /v1/audio/voices` directly on `Front` using the configured voice directory plus cached `capabilities.audio_voices` when a model is cold/parked (or expose library voice names on `/v1/models` alongside `audio_voice_library`), reserving model leasing for actual synthesis requests.
+
+**Impact on `hass_radiance`:**
+Allows Home Assistant TTS setup and config flows to populate both voice-library and built-in voices immediately for cold/parked TTS models without waking them.
 
 

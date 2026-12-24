@@ -51,4 +51,7 @@ async def async_get_config_entry_diagnostics(
         if coord_data and coord_data.fleet is not None
         else None,
         "fleet_access_denied": coord_data.fleet_access_denied if coord_data else False,
+        "warm_status": {
+            sub_id: asdict(status) for sub_id, status in runtime.warm_status.items()
+        },
     }

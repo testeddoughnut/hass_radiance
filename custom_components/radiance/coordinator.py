@@ -20,6 +20,7 @@ from .client import (
     RadianceError,
     ServerVersion,
 )
+from .client.models import RESIDENT_STATES
 from .const import DEFAULT_SCAN_INTERVAL_SECONDS, DOMAIN, LOGGER
 
 if TYPE_CHECKING:
@@ -65,6 +66,7 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         self.enable_fleet_monitoring = enable_fleet_monitoring
         self._fleet_access_denied = False
         self._last_uptime_s: float | None = None
+        self._was_unavailable = False
         self._boot_generation = 0
         self._model_state_generations: dict[str, int] = {}
         self._last_model_states: dict[str, str | None] = {}
@@ -80,6 +82,7 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
                 f"Authentication failed for Radiance at {self.client.base_url}: {err}"
             ) from err
         except (RadianceConnectionError, RadianceError) as err:
+            self._was_unavailable = True
             raise UpdateFailed(
                 f"Failed to communicate with Radiance at {self.client.base_url}: {err}"
             ) from err
@@ -109,7 +112,7 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
                 else:
                     LOGGER.debug("Transient /admin/fleet error: %s", err)
 
-        # Detect Radiance server restart via uptime drop
+        # Detect Radiance server restart via uptime drop, or recovery from outage
         if fleet is not None:
             if self._last_uptime_s is not None and fleet.uptime_s < self._last_uptime_s:
                 self._boot_generation += 1
@@ -120,6 +123,15 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
                     self._boot_generation,
                 )
             self._last_uptime_s = fleet.uptime_s
+        elif self._was_unavailable:
+            self._boot_generation += 1
+            self._voices_cache.clear()
+            LOGGER.info(
+                "Radiance at %s recovered after outage (boot generation %s)",
+                self.client.base_url,
+                self._boot_generation,
+            )
+        self._was_unavailable = False
 
         # Track per-model load/restore generation for prefix-cache pre-warming
         model_generations: dict[str, tuple[int, int]] = {}
@@ -131,7 +143,7 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         else:
             for model_id, card in models.items():
                 prev_state = self._last_model_states.get(model_id)
-                if card.is_resident and prev_state not in ("resident", "open"):
+                if card.is_resident and prev_state not in RESIDENT_STATES:
                     self._model_state_generations[model_id] = (
                         self._model_state_generations.get(model_id, 0) + 1
                     )

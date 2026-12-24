@@ -6,12 +6,26 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.const import ATTR_ENTITY_ID, CONF_LLM_HASS_API, CONF_PROMPT
+from homeassistant.const import (
+    ATTR_AREA_ID,
+    ATTR_DEVICE_ID,
+    ATTR_ENTITY_ID,
+    CONF_LLM_HASS_API,
+    CONF_PROMPT,
+)
 from homeassistant.core import Context
-from homeassistant.helpers import llm
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+    llm,
+)
 import probatio
+import pytest
 
 from custom_components.radiance.const import (
+    ATTR_SATELLITE_DEVICE_ID,
     CONF_CONTINUE_CONVERSATION,
     CONF_MODEL,
     CONF_PREWARM_MODE,
@@ -25,10 +39,16 @@ from custom_components.radiance.const import (
     SUBENTRY_CONVERSATION,
     THINKING_MODE_EFFORT,
 )
+from custom_components.radiance.entity import (
+    _trim_messages,
+    encode_attachments,
+)
 
 from .conftest import StaticTestAPI, setup_radiance_entry
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from homeassistant.core import HomeAssistant
 
     from .mock_radiance import MockRadianceServer
@@ -374,3 +394,124 @@ async def test_conversation_continue_conversation_toggle(
         agent_id="conversation.no_followup",
     )
     assert res_disabled.continue_conversation is False
+
+
+async def test_prewarm_does_not_spam_on_steady_state_polls_and_tracks_cold_wake(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Steady-state polls do not re-warm, and waking a cold model records its new gen."""
+    mock_radiance.auto_load_on_request = True
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_CONVERSATION,
+            title="Cold Always",
+            unique_id=None,
+            data={
+                CONF_MODEL: "cold-chat-model",
+                # Dynamic Jinja changes on every render; steady-state polls must NOT re-warm
+                CONF_PROMPT: "Prompt {{ states('sensor.tick') }}",
+                CONF_PREWARM_MODE: PREWARM_MODE_ALWAYS,
+            },
+        )
+    ]
+    hass.states.async_set("sensor.tick", "1")
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    # Cold model woke once and immediately shows cache_warmed=True for the loaded generation
+    assert len(mock_radiance.chat_requests) == 1
+    state = hass.states.get("conversation.cold_always")
+    assert state is not None
+    assert state.attributes["cache_warmed"] is True
+    bs = hass.states.get("binary_sensor.cold_always_prefix_cache_warmed")
+    assert bs is not None
+    assert bs.state == "on"
+
+    # Changing a template value + steady-state coordinator refreshes must NOT re-warm
+    hass.states.async_set("sensor.tick", "2")
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert len(mock_radiance.chat_requests) == 1
+
+
+async def test_warm_cache_service_targets_device_and_area_with_satellite_id(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """radiance.warm_cache resolves device/area targets without colliding with satellite_device_id."""
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_CONVERSATION,
+            title="Kitchen Voice",
+            unique_id=None,
+            data={CONF_MODEL: "qwen4-35b"},
+        )
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    ent_reg = er.async_get(hass)
+    ent_entry = ent_reg.async_get("conversation.kitchen_voice")
+    assert ent_entry is not None
+    assert ent_entry.device_id is not None
+
+    area = ar.async_get(hass).async_create("Kitchen")
+    dr.async_get(hass).async_update_device(ent_entry.device_id, area_id=area.id)
+
+    # Target by device_id + pass satellite_device_id cleanly (no key collision!)
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_WARM_CACHE,
+        {
+            ATTR_DEVICE_ID: [ent_entry.device_id],
+            ATTR_SATELLITE_DEVICE_ID: "sat-kitchen-1",
+        },
+        blocking=True,
+    )
+    assert len(mock_radiance.chat_requests) == 1
+    state = hass.states.get("conversation.kitchen_voice")
+    assert state is not None
+    assert state.attributes["cache_warm_device_id"] == "sat-kitchen-1"
+
+    # Target by area_id
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_WARM_CACHE,
+        {ATTR_AREA_ID: area.id},
+        blocking=True,
+    )
+    assert len(mock_radiance.chat_requests) == 2
+
+
+def test_trim_messages_and_encode_attachments(tmp_path: Path) -> None:
+    """History trimming starts on a user turn, and attachment encoding honors allow_docs."""
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+        {"role": "user", "content": "u3"},
+    ]
+    trimmed = _trim_messages(msgs, max_history=4)
+    assert [m["role"] for m in trimmed] == ["system", "user", "assistant", "user"]
+    assert trimmed[1]["content"] == "u2"
+
+    img_file = tmp_path / "photo.jpg"
+    img_file.write_bytes(b"\xff\xd8\xff")
+    pdf_file = tmp_path / "doc.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    attachments = [
+        conversation.Attachment(
+            media_content_id="1", mime_type="image/jpg", path=img_file
+        ),
+        conversation.Attachment(
+            media_content_id="2", mime_type="application/pdf", path=pdf_file
+        ),
+    ]
+    parts = encode_attachments(attachments, allow_documents=True)
+    assert parts[0]["type"] == "image_url"
+    assert parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert parts[1]["type"] == "file"
+    assert parts[1]["file"]["filename"] == "doc.pdf"
+
+    with pytest.raises(HomeAssistantError, match="Unsupported attachment MIME type"):
+        encode_attachments([attachments[1]], allow_documents=False)

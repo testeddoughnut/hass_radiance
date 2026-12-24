@@ -46,7 +46,7 @@
         },
         "data_description": {
           "url": "Base address of your Radiance server, including protocol and port. Any trailing /v1 path is stripped automatically.",
-          "api_key": "Optional bearer token if authentication is enabled on Radiance. Also required for GPU and fleet monitoring on multi-model servers."
+          "api_key": "Leave blank to keep the existing API key, or enter a new bearer token. Required for authentication and GPU/fleet monitoring when enabled on Radiance."
         },
         "sections": {
           "advanced_settings": {
@@ -163,7 +163,8 @@
         "reconfigure": "Reconfigure AI Task"
       },
       "error": {
-        "model_required": "Select at least a text and vision model or an image generation model."
+        "model_required": "Select at least a text and vision model or an image generation model.",
+        "invalid_image_size": "Image size must be Automatic or WIDTHxHEIGHT (for example, 1024x1024)."
       },
       "step": {
         "init": {
@@ -493,7 +494,13 @@
   "services": {
     "warm_cache": {
       "name": "Warm prefix cache",
-      "description": "Pre-warm Radiance's KV prefix cache for one or more Radiance conversation, AI task, or STT entities."
+      "description": "Pre-warm Radiance's KV prefix cache and linear-attention checkpoints for one or more Radiance conversation, AI task, or STT entities.",
+      "fields": {
+        "satellite_device_id": {
+          "name": "Assist satellite device",
+          "description": "Optional Assist satellite device to render timer tools and area context for during cache warming (used by conversation and AI task entities). Defaults to the last real conversation turn's context."
+        }
+      }
     }
   }
 }

@@ -163,13 +163,8 @@ async def test_ai_task_image_only_entity(
     supported = state.attributes["supported_features"]
     assert supported & ai_task.AITaskEntityFeature.GENERATE_IMAGE
     assert not (supported & ai_task.AITaskEntityFeature.GENERATE_DATA)
-    assert "ai_task.image_studio" in entry.runtime_data.warmable_entities
-    assert (
-        await entry.runtime_data.warmable_entities[
-            "ai_task.image_studio"
-        ].async_warm_cache(force=True)
-        is False
-    )
+    assert "ai_task.image_studio" not in entry.runtime_data.warmable_entities
+    assert "cache_warmed" not in state.attributes
     assert hass.states.get("binary_sensor.image_studio_prefix_cache_warmed") is None
 
     gen_res = await ai_task.async_generate_image(

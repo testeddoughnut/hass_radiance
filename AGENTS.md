@@ -21,12 +21,12 @@ custom_components/radiance/
 ├── const.py             # Domain, config keys, section keys, defaults, subentry types, LOGGER
 ├── config_flow.py       # Server ConfigFlow (user/reauth/reconfigure) + 5 ConfigSubentryFlow classes
 ├── coordinator.py       # DataUpdateCoordinator polling /health, /v1/models, optional /admin/fleet
-├── diagnostics.py       # Redacted entry, subentry, model, and fleet diagnostics
-├── entity.py            # RadianceBaseLLMEntity (ChatLog <-> /v1/chat/completions SSE & tool loop)
-├── conversation.py      # Streaming ConversationEntity + opt-in prefix-cache pre-warming
-├── ai_task.py           # RadianceAITaskEntity (data/JSON/image) & RadianceEvaluationEntity (/v1/systemone)
+├── diagnostics.py       # Redacted entry, subentry, model, fleet, and warm_status diagnostics
+├── entity.py            # RadianceBaseLLMEntity (ChatLog <-> SSE & tool loop) + RadiancePrewarmEntity
+├── conversation.py      # Streaming ConversationEntity + follow-up toggle + satellite pre-warming
+├── ai_task.py           # RadianceAITaskEntity (data/JSON/image/prewarm) & RadianceEvaluationEntity (/v1/systemone)
 ├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity (Jinja instructions)
-├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT entity (Jinja prompt + keyword lists)
+├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT (Jinja prompt, TargetSelector preseed, echo guard, prewarm)
 ├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
 ├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
 ├── services.yaml        # radiance.warm_cache service schema
@@ -49,7 +49,6 @@ scripts/
 └── smoke_test.py        # Manual live smoke test against a running Radiance server
 
 docs/
-├── PLAN.md                              # Architecture plan and v1/v2 scope
 └── UPSTREAM_RADIANCE_RECOMMENDATIONS.md # Documented Radiance server quirks & workarounds
 ```
 
@@ -118,8 +117,11 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
 - **Load ordering**: `manifest.json` declares `"dependencies": ["conversation"]` and `"after_dependencies": ["assist_pipeline", "intent"]` so Assist satellites and timer tools are registered before prefix-cache pre-warming runs.
 - **No blocking I/O on the event loop**: Reading attachment files (`Path.read_bytes`) and Pillow image decoding (`PIL.Image.open`) must run via `hass.async_add_executor_job(...)`.
 - **Platform concurrency**: Set `PARALLEL_UPDATES = 0` on entity platforms.
-- **Translations**: `custom_components/radiance/strings.json` and `custom_components/radiance/translations/en.json` MUST be kept identical whenever UI labels, config fields, errors, abort reasons, or entity translation keys change.
-- **Secrets**: Mark API key fields with `probatio.Secret(CONF_API_KEY)` in `config_flow.py` and keep `CONF_API_KEY` in `TO_REDACT` in `diagnostics.py`.
+- **Translations**: `custom_components/radiance/strings.json` and `custom_components/radiance/translations/en.json` MUST be kept identical whenever UI labels, config fields, errors, abort reasons, service fields, or entity translation keys change.
+- **Secrets**: Mark API key fields with `probatio.Secret(CONF_API_KEY)` in `config_flow.py`, never echo `CONF_API_KEY` back in `suggested_values` on `reconfigure` (preserve the stored key when left blank), and keep `CONF_API_KEY` in `TO_REDACT` in `diagnostics.py`.
+- **Entity naming**: Primary subentry entities (`conversation`, `ai_task`, `tts`, `stt`) use `_attr_has_entity_name = True` and `_attr_name = None` so they inherit the subentry device name cleanly.
+- **Targeted services**: Domain services with `target:` in `services.yaml` must build schemas with `cv.TARGET_SERVICE_FIELDS`, resolve targets via `service.async_extract_entity_ids`, and never name custom fields after standard target keys (`entity_id`, `device_id`, `area_id`, `floor_id`, `label_id`—e.g. `warm_cache` uses `satellite_device_id`).
+- **Chat sessions**: Always pass a `Context` to `chat_session.async_get_chat_session(hass, context=...)` (required for HA 2027.5+ compatibility).
 
 ### Config Flow & UI Conventions
 
@@ -129,10 +131,12 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
   - Use `TemplateSelector()` for all Jinja-rendered prompt/instruction fields (`conversation.prompt`, `tts.instructions`, `stt.prompt`). For `tts.instructions`, include `CONF_INSTRUCTIONS` in `SUPPORTED_OPTIONS` and render it into `default_options` so dynamic template output participates in HA's TTS cache key and allows per-call overrides.
   - Use `SelectSelector` with `multiple=True` and `mode=SelectSelectorMode.DROPDOWN` for `CONF_LLM_HASS_API`, tagging admin-only APIs with `f"{api.name} (Admin)" if api.requires_admin else api.name`, pruning stale API IDs on reconfigure, and clarifying in `data_description` that **Home Assistant (Admin)** only works for administrators (not voice assistant devices).
   - Use `TextSelector(TextSelectorConfig(multiple=True, type=TextSelectorType.TEXT))` for multi-item lists (`CONF_STT_KEYWORDS`, stored as `list[str]`).
+  - Use `TargetSelector()` for `CONF_STT_PRESEED_TARGETS` (resolving selected floors, areas, devices, entities, and labels with exclusions, skipping disabled/hidden entries during label expansion and pruning stale IDs on reconfigure).
+  - Use `LanguageSelector` for `CONF_LANGUAGE` in STT (narrowed to model-reported `audio_transcription_languages` when known).
   - Use `NumberSelectorMode.BOX` for numeric inputs so optional fields remain cleanly blankable.
   - Use `translation_key` with top-level `"selector"` entries in `strings.json` / `translations/en.json` for all fixed enum dropdowns (never hardcode English labels or expose raw lowercase slugs like `"xhigh"`).
 - **Progressive disclosure & flat storage**: Keep primary fields (2–4) at the top of each form and group secondary options into collapsed `data_entry_flow.section(..., options=SectionConfig(collapsed=True))` blocks. Flatten sections back to flat `entry.data` / `subentry.data` on submit via `_flatten_section_data` and re-nest on reconfigure via `_nest_section_data` so runtime entities stay decoupled from UI layout.
-- **Conditional visibility (`FieldCondition`)**: Use `data_entry_flow.Optional(..., visible=...)` for dependent fields (`reasoning_effort`, `reasoning_max_tokens`, `stt.delay`). Because HA evaluates `visible` conditions within the same nesting level only, always keep controlling and dependent fields as siblings in the same schema or section.
+- **Conditional visibility (`FieldCondition`)**: Use `data_entry_flow.Optional(..., visible=...)` for dependent fields (`reasoning_effort`, `reasoning_max_tokens`, `stt.language`, `stt.delay`). Because HA evaluates `visible` conditions within the same nesting level only, always keep controlling and dependent fields as siblings in the same schema or section.
 - **Deduplicated LLM flows & capability-aware AI Task**: Keep shared Conversation / AI Task schema builders and cleanup helpers on `_BaseLLMSubentryFlow`. Keep AI Task as a 2-step flow (`init` model selection → `options`) so Step 2 only exposes options applicable to the selected model(s) (no image fields for text-only models, no chat/tool/reasoning/prewarm fields for image-only models, no `image_steps` for fixed-step image models).
 - **`hassfest` translation constraints**: Every key in `data_description` MUST exist in `data` at the same step or section level; never include raw URLs (`http://...`, `https://...`), HTML tags, or `[%key:...%]` references in translation strings (Markdown `**bold**` is valid); keep `strings.json` and `translations/en.json` byte-for-byte identical.
 - **Local brand icons**: Keep `custom_components/radiance/brand/` (`icon.png`, `icon@2x.png`, `dark_icon.png`, `dark_icon@2x.png`) derived from Radiance's official mark in light/dark `--primary` blue.
@@ -141,7 +145,10 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
 
 These are verified behaviors of live Radiance servers (2.12–2.13+) that must not be regressed:
 
-- **Never wake cold models during discovery/probing**: On multi-model fleets, bare `GET /version` returns HTTP `400` (`?model=` required), and passing a cold model wakes it. `RadianceClient.probe_server()` checks `/health` and `/v1/models` first, then reads version from `/admin/fleet`, bare `/version`, or `/version?model=<already_resident>`.
+- **Never wake cold models during discovery/probing**: On multi-model fleets, bare `GET /version` returns HTTP `400` (`?model=` required), and passing a cold model to `/version` or `GET /v1/audio/voices?model=<id>` wakes it. `RadianceClient.probe_server()` checks `/health` and `/v1/models` first, then reads version from `/admin/fleet`, bare `/version`, or `/version?model=<already_resident>`. Both `tts.py` and `config_flow.py` MUST guard `/v1/audio/voices` calls with `coordinator.is_model_open(...)`.
+- **SSE & WebSocket stream resilience (`client/client.py`)**:
+  - Decode SSE chat streams with `codecs.getincrementaldecoder("utf-8")` so multi-byte UTF-8 sequences split across TCP chunks never corrupt.
+  - In `stream_speech` and `stream_transcription`, close the WebSocket immediately when the upstream sender coroutine raises so the receiver loop aborts and propagates the exception instead of hanging until the 300 s receive timeout.
 - **Resident model states**: Radiance uses `"resident"` or `"open"` (`RESIDENT_STATES` in `client/models.py`), while single-model servers may omit `state` on `/v1/models`. Always check `card.is_resident` / `coordinator.is_model_open(model_id)` rather than comparing against a single literal string.
 - **Graceful `/admin/fleet` degradation**: `/admin/fleet` may return `401`/`403` (non-admin or missing API key) or `404` (single-model server). `RadianceCoordinator` latches `_fleet_access_denied` and continues operating cleanly with `/health` + `/v1/models`.
 - **Cold models & custom IDs in selectors**: Unloaded models may have empty `capabilities`. Config flow model dropdowns must present matching capable models first, then cold/unknown models, with `custom_value=True` so virtual pool IDs, aliases, and `base:lora` names always work.
@@ -154,10 +161,12 @@ These are verified behaviors of live Radiance servers (2.12–2.13+) that must n
   - Re-align odd-length PCM chunks onto even 16-bit LE frame boundaries before `ws.send_bytes`.
   - Radiance rejects `input_audio_buffer.commit` with less than `100 ms` of audio (`REALTIME_MIN_COMMIT_SECONDS = 0.1`); follow `commit` with `input_audio_buffer.clear` as a FIFO fence so multi-turn auto-splits drain cleanly before yielding the final transcript.
   - Only use WS realtime for 16-bit mono WAV/PCM when streaming is enabled; fall back to batch `POST /v1/audio/transcriptions` otherwise.
-- **Prefix-cache pre-warming (`conversation.py`, `binary_sensor.py`, `client.warm_cache`)**:
+- **Prefix-cache pre-warming (`entity.py`, `conversation.py`, `ai_task.py`, `stt.py`, `binary_sensor.py`, `client.warm_cache`)**:
+  - Unified via `RadiancePrewarmEntity` across conversation, text-capable AI Task, and chat-capable STT entities (image-only AI Task and decision evaluation entities do not participate).
   - Sends `priority: -1`, `max_tokens: 1`, `temperature: 0.0`, stripping `reasoning.min_tokens` if configured. Prefers a system-only turn and automatically falls back on HTTP `400` to adding a minimal user message (for templates such as Gemma/Mistral).
-  - Reuses `_last_llm_context` (or falls back to a timer-capable `assist_satellite` `device_id`) so HA's `AssistAPI` injects the exact same timer tool schemas and prompt prefix as live voice turns.
-  - Tracks `WarmCacheStatus` on `entry.runtime_data.warm_status[subentry_id]` and notifies the paired diagnostic `RadianceCacheWarmedBinarySensor` via `add_warm_listener` / `notify_warm_update`. Warmth invalidates automatically when `boot_generation` (uptime drop) or `model_generations` (`(loads, restores)`) changes or the model is no longer open.
+  - Conversation entities reuse `_last_llm_context` (or fall back to a timer-capable `assist_satellite` `device_id`) so HA's `AssistAPI` injects the exact same timer tool schemas and prompt prefix as live voice turns.
+  - Only schedule background pre-warming on coordinator updates when `not self.is_cache_warmed` (never re-warm on steady-state 30 s polls, even when `DATE_TIME_PROMPT` or dynamic Jinja is present). Serialize `async_warm_cache` with `_prewarm_lock`, and refresh coordinator state after waking a cold model so `warm_gen` tracks the newly loaded `(loads, restores)` generation without double-warming.
+  - Tracks `WarmCacheStatus` on `entry.runtime_data.warm_status[subentry_id]` and notifies the paired diagnostic `RadianceCacheWarmedBinarySensor` via `add_warm_listener` / `notify_warm_update`. Warmth invalidates automatically when `boot_generation` (uptime drop or outage recovery) or `model_generations` (`(loads, restores)`) changes or the model is no longer open.
 - **Image generation & editing (`ai_task.py`, `client/media.py`)**:
   - Snap sizes with `normalize_size(size, caps)` against `image_size_multiple` and `image_max_output_pixels`.
   - Omit `num_inference_steps` when `caps.image_fixed_steps` is set.
@@ -184,6 +193,15 @@ These are verified behaviors of live Radiance servers (2.12–2.13+) that must n
 - **Use `MockRadianceServer` (`tests/mock_radiance.py`)**: Keep the mock server faithful to real Radiance protocol rules (e.g., multi-model `/version` 400 without `?model=`, `session.config` field allowlist, odd-length PCM rejection, `input_audio_buffer_commit_empty`). When adding support for a new Radiance route or field, add it to `MockRadianceServer` first.
 - **Test coverage**: Add unit tests in `tests/test_client.py` / `tests/test_media.py` for client/protocol logic and integration tests in the corresponding `tests/test_<platform>.py` for HA entity/flow/coordinator behavior.
 - Mark any test that hits a live Radiance server with `@pytest.mark.live`.
+
+---
+
+## Git Hygiene
+
+- **Logical, reviewable commits**: Break work into small, focused, logical commits rather than bundling unrelated changes together (for example, keep bug fixes, new features, refactors, and documentation updates in separate commits so each diff is easy to review and bisect).
+- **Accurate commit messages**: Follow Conventional Commits style matching the repository history (`feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`, `docs: ...`, `test(scope): ...`, `chore(scope): ...`). Keep the subject concise and accurate to the diff, and add a brief body explaining *why* when behavior or workarounds are non-obvious.
+- **Line length**: Follow standard Git commit formatting—keep the subject line under 72 characters (ideally ≤ 50), separate subject and body with a blank line, and wrap body lines at 72 characters.
+- **Keep commits green**: Aim for each commit to leave tests, linting, and type checking passing (`make test`).
 
 ---
 
