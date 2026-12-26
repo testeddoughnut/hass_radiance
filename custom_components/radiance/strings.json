@@ -148,6 +148,20 @@
                 "continue_conversation": "Keep Assist listening for a follow-up reply when the response ends with a question. Disable to prevent voice satellites from re-opening the microphone after rhetorical or clarifying questions.",
                 "prewarm_mode": "Pre-compute Radiance's KV prefix cache for the system prompt and tools. **When model is loaded** never wakes cold models; **Always** wakes the model on startup or server restart."
               }
+            },
+            "debug_logging": {
+              "name": "Debug logging",
+              "description": "Choose what additional request and response details to write to the log when debug logging is enabled for Radiance.",
+              "data": {
+                "debug_log_prompts": "Log prompts and messages",
+                "debug_log_tools": "Log tool definitions",
+                "debug_log_responses": "Log responses"
+              },
+              "data_description": {
+                "debug_log_prompts": "Log the rendered system prompt, conversation messages, and prefix-cache pre-warm prompts. Base64 attachments are replaced with compact size placeholders. Only active while debug logging is enabled for Radiance.",
+                "debug_log_tools": "Log full OpenAPI tool schemas sent to Radiance for live turns and prefix-cache pre-warming. These payloads can be large. Only active while debug logging is enabled for Radiance.",
+                "debug_log_responses": "Log assistant replies, thinking content, tool call arguments, and tool results returned during each turn. Only active while debug logging is enabled for Radiance."
+              }
             }
           }
         }
@@ -252,6 +266,20 @@
                 "parallel_tool_calls": "Allow the model to call multiple tools in a single turn. Disable if a smaller local model struggles with parallel calls.",
                 "prewarm_mode": "Pre-compute Radiance's KV prefix cache for the system prompt and tools. **When model is loaded** never wakes cold models; **Always** wakes the model on startup or server restart."
               }
+            },
+            "debug_logging": {
+              "name": "Debug logging",
+              "description": "Choose what additional request and response details to write to the log when debug logging is enabled for Radiance.",
+              "data": {
+                "debug_log_prompts": "Log prompts and messages",
+                "debug_log_tools": "Log tool definitions",
+                "debug_log_responses": "Log responses"
+              },
+              "data_description": {
+                "debug_log_prompts": "Log rendered prompts, task messages, image generation or edit instructions, and prefix-cache pre-warm prompts. Base64 attachments are replaced with compact size placeholders. Only active while debug logging is enabled for Radiance.",
+                "debug_log_tools": "Log full OpenAPI tool schemas and structured output JSON schemas sent to Radiance. These payloads can be large. Only active while debug logging is enabled for Radiance.",
+                "debug_log_responses": "Log model replies, thinking content, tool calls, tool results, and revised image prompts. Only active while debug logging is enabled for Radiance."
+              }
             }
           }
         }
@@ -279,6 +307,20 @@
           "data_description": {
             "name": "Friendly name for this evaluation entity.",
             "model": "Must be a native decision model served through Radiance's /v1/systemone endpoint."
+          },
+          "sections": {
+            "debug_logging": {
+              "name": "Debug logging",
+              "description": "Choose what additional evaluation details to write to the log when debug logging is enabled for Radiance.",
+              "data": {
+                "debug_log_prompts": "Log prompts and inputs",
+                "debug_log_responses": "Log answers"
+              },
+              "data_description": {
+                "debug_log_prompts": "Log the state payload and questions sent to /v1/systemone (image attachments are counted rather than logged as base64). Only active while debug logging is enabled for Radiance.",
+                "debug_log_responses": "Log the raw evaluation answers and probabilities returned by Radiance. Only active while debug logging is enabled for Radiance."
+              }
+            }
           }
         }
       },
@@ -323,6 +365,16 @@
                 "streaming": "Stream synthesized audio as text arrives from the LLM. Disable to synthesize complete responses over HTTP.",
                 "split_granularity": "How Radiance chunks text before synthesis. Clause minimizes time-to-first-audio; Sentence preserves longer phrasing.",
                 "language": "Optional language code for non-streaming HTTP TTS on models with an explicit language slot. Leave blank for models that detect language from input text; ignored during WebSocket streaming."
+              }
+            },
+            "debug_logging": {
+              "name": "Debug logging",
+              "description": "Choose what additional speech request details to write to the log when debug logging is enabled for Radiance.",
+              "data": {
+                "debug_log_prompts": "Log voice instructions and text"
+              },
+              "data_description": {
+                "debug_log_prompts": "Log rendered voice instructions and the input text sent for synthesis (logged after stream completion in WebSocket mode). Only active while debug logging is enabled for Radiance."
               }
             }
           }
@@ -386,6 +438,18 @@
                 "prompt": "Optional background context or vocabulary formatting sent to the speech model. Do not enter chat or formatting instructions (speech models are not instruction-following LLMs and may echo instructions). Supports Home Assistant Jinja templates with a `keywords` list variable containing your custom and preseeded vocabulary (for example, joining `keywords` with commas or newlines using the `join` filter). If `keywords` is omitted or the prompt is blank, keywords are appended one per line automatically. Avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
                 "keywords": "Specific names, places, or terms to bias transcription toward.",
                 "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. Labels expand to all tagged areas, devices, and entities; use **Exclude target** below to omit specific items from selected labels. New setups include persons by default; keeping this list focused reduces silence hallucinations."
+              }
+            },
+            "debug_logging": {
+              "name": "Debug logging",
+              "description": "Choose what additional transcription details to write to the log when debug logging is enabled for Radiance.",
+              "data": {
+                "debug_log_prompts": "Log recognition prompts",
+                "debug_log_responses": "Log transcripts"
+              },
+              "data_description": {
+                "debug_log_prompts": "Log the full rendered recognition context prompt (including preseeded keywords) sent for realtime transcription, batch transcription, and prefix-cache pre-warming. Only active while debug logging is enabled for Radiance.",
+                "debug_log_responses": "Log final transcripts and suppressed partial context-echo hallucinations. Only active while debug logging is enabled for Radiance."
               }
             }
           }

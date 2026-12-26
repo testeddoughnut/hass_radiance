@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 from json import JSONDecodeError
+import logging
+import time
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import ai_task, conversation
@@ -12,10 +14,11 @@ from homeassistant.components.ai_task.const import DEFAULT_SYSTEM_PROMPT
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
+from homeassistant.helpers.json import json_dumps
 from homeassistant.util.json import json_loads
 from PIL import Image
 
-from .client import RadianceError
+from .client import RadianceError, normalize_size
 from .const import (
     CONF_CHAT_MODEL,
     CONF_IMAGE_GUIDANCE,
@@ -333,8 +336,42 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
         steps = int(raw_steps) if raw_steps else None
         raw_guidance = self.subentry.data.get(CONF_IMAGE_GUIDANCE)
         guidance = float(raw_guidance) if raw_guidance is not None else None
+        mode = "edit" if task.attachments else "generate"
+        started = time.perf_counter()
 
         try:
+            resolved_size = normalize_size(size, caps)
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                fixed_steps = caps.image_fixed_steps if caps else None
+                effective_steps = None if fixed_steps is not None else steps
+                LOGGER.debug(
+                    "Radiance image %s request for %s (model=%s, size=%s->%s, "
+                    "steps=%s, fixed_steps=%s, guidance=%s, attachments=%d)",
+                    mode,
+                    self.entity_id,
+                    image_model,
+                    size,
+                    resolved_size,
+                    effective_steps,
+                    fixed_steps,
+                    guidance,
+                    len(task.attachments) if task.attachments else 0,
+                )
+                if self._debug_log_prompts:
+                    att_names = (
+                        [att.path.name for att in task.attachments]
+                        if task.attachments
+                        else []
+                    )
+                    LOGGER.debug(
+                        "Radiance image %s prompt for %s (model=%s, attachments=%s): %s",
+                        mode,
+                        self.entity_id,
+                        image_model,
+                        att_names,
+                        task.instructions,
+                    )
+
             if task.attachments:
                 files = await self.hass.async_add_executor_job(
                     _read_image_files, task.attachments
@@ -378,6 +415,28 @@ class RadianceAITaskEntity(ai_task.AITaskEntity, RadiancePrewarmEntity):
                 f"Failed to decode generated image from Radiance: {err}"
             ) from err
 
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            LOGGER.debug(
+                "Radiance image %s completed for %s (model=%s, duration_ms=%d, "
+                "output=%sx%s %s, bytes=%d)",
+                mode,
+                self.entity_id,
+                image_model,
+                duration_ms,
+                width,
+                height,
+                mime_type,
+                len(img_bytes),
+            )
+            if self._debug_log_responses and first.revised_prompt:
+                LOGGER.debug(
+                    "Radiance image revised_prompt for %s (model=%s): %s",
+                    self.entity_id,
+                    image_model,
+                    first.revised_prompt,
+                )
+
         return ai_task.GenImageTaskResult(
             image_data=img_bytes,
             conversation_id=chat_log.conversation_id,
@@ -416,11 +475,30 @@ class RadianceEvaluationEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
                 _read_decision_images, task.attachments
             )
 
+        questions_dict = dict(task.questions)
+        started = time.perf_counter()
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                "Radiance evaluation request for %s (model=%s, questions=%d, attachments=%d)",
+                self.entity_id,
+                self.model_id,
+                len(questions_dict),
+                len(images) if images else 0,
+            )
+            if self._debug_log_prompts:
+                LOGGER.debug(
+                    "Radiance evaluation inputs for %s (model=%s): state=%s questions=%s",
+                    self.entity_id,
+                    self.model_id,
+                    json_dumps(task.state),
+                    json_dumps(questions_dict),
+                )
+
         try:
             response = await self.entry.runtime_data.client.evaluate_decision(
                 self.model_id,
                 task.state,
-                dict(task.questions),
+                questions_dict,
                 images=images,
             )
         except RadianceError as err:
@@ -446,5 +524,22 @@ class RadianceEvaluationEntity(ai_task.AITaskEntity, RadianceBaseLLMEntity):
                 raise HomeAssistantError(
                     f"Radiance returned an invalid answer for '{q_id}': {err}"
                 ) from err
+
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            LOGGER.debug(
+                "Radiance evaluation completed for %s (model=%s, duration_ms=%d, answers=%d)",
+                self.entity_id,
+                self.model_id,
+                duration_ms,
+                len(parsed),
+            )
+            if self._debug_log_responses:
+                LOGGER.debug(
+                    "Radiance evaluation answers for %s (model=%s): %s",
+                    self.entity_id,
+                    self.model_id,
+                    json_dumps(raw_answers),
+                )
 
         return ai_task.EvaluationTaskResult(answers=parsed)

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from functools import partial
 import hashlib
 import json
+import logging
 import time
 from typing import TYPE_CHECKING, Any, override
 
@@ -30,6 +31,9 @@ from .client import (
 )
 from .const import (
     CONF_CHAT_MODEL,
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
+    CONF_DEBUG_LOG_TOOLS,
     CONF_IMAGE_MODEL,
     CONF_MAX_HISTORY,
     CONF_MAX_TOKENS,
@@ -42,6 +46,9 @@ from .const import (
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
     CONF_TOP_P,
+    DEFAULT_DEBUG_LOG_PROMPTS,
+    DEFAULT_DEBUG_LOG_RESPONSES,
+    DEFAULT_DEBUG_LOG_TOOLS,
     DEFAULT_MAX_HISTORY,
     DEFAULT_PARALLEL_TOOL_CALLS,
     DEFAULT_PREWARM_MODE,
@@ -191,6 +198,63 @@ def format_tool(
     return {"type": "function", "function": tool_spec}
 
 
+def _redact_data_url(url: str) -> str:
+    """Replace base64 data URLs with a compact size placeholder for debug logs."""
+    if url.startswith("data:") and "," in url:
+        header, payload = url.split(",", 1)
+        return f"<{header}, {len(payload)} chars>"
+    return url
+
+
+def _sanitize_messages_for_log(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a copy of chat messages with base64 attachments redacted for logging."""
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            clean_parts: list[Any] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    clean_parts.append(part)
+                    continue
+                if part.get("type") == "image_url" and isinstance(
+                    part.get("image_url"), dict
+                ):
+                    img_obj = dict(part["image_url"])
+                    if isinstance(img_obj.get("url"), str):
+                        img_obj["url"] = _redact_data_url(img_obj["url"])
+                    clean_parts.append({**part, "image_url": img_obj})
+                elif part.get("type") == "file" and isinstance(part.get("file"), dict):
+                    file_obj = dict(part["file"])
+                    if isinstance(file_obj.get("file_data"), str):
+                        file_obj["file_data"] = _redact_data_url(file_obj["file_data"])
+                    clean_parts.append({**part, "file": file_obj})
+                else:
+                    clean_parts.append(part)
+            sanitized.append({**msg, "content": clean_parts})
+        else:
+            sanitized.append(msg)
+    return sanitized
+
+
+def _compute_prefix_hash(
+    system_prompt: str,
+    tools: list[dict[str, Any]] | None,
+) -> str:
+    """Return a short stable hash of (system_prompt, tools) for KV-cache comparison."""
+    return hashlib.sha256(
+        json_dumps({"system": system_prompt, "tools": tools}).encode()
+    ).hexdigest()[:12]
+
+
+@dataclass(slots=True)
+class _StreamMetrics:
+    """Timing and finish metadata captured while streaming a chat completion."""
+
+    first_token_at: float | None = None
+    finish_reason: str | None = None
+
+
 def _repair_tool_arg_value(value: Any) -> Any:
     """Repair JSON-encoded nested arguments occasionally emitted by local models."""
     if not isinstance(value, str):
@@ -200,9 +264,11 @@ def _repair_tool_arg_value(value: Any) -> Any:
         stripped.startswith("[") and stripped.endswith("]")
     ):
         try:
-            return json.loads(stripped)
+            repaired = json.loads(stripped)
         except json.JSONDecodeError:
             return value
+        LOGGER.debug("Repaired stringified JSON tool argument value")
+        return repaired
     return value
 
 
@@ -326,6 +392,7 @@ def _trim_messages(
 async def _transform_stream(
     stream: AsyncIterable[ChatStreamChunk],
     on_usage: Callable[[ChatUsage], None] | None = None,
+    metrics: _StreamMetrics | None = None,
 ) -> AsyncGenerator[conversation.AssistantContentDeltaDict]:
     """Transform Radiance SSE chunks into Home Assistant ChatLog delta dicts."""
     sent_role = False
@@ -334,6 +401,8 @@ async def _transform_stream(
     async for chunk in stream:
         if chunk.usage is not None and on_usage is not None:
             on_usage(chunk.usage)
+        if chunk.finish_reason is not None and metrics is not None:
+            metrics.finish_reason = chunk.finish_reason
 
         delta: conversation.AssistantContentDeltaDict = {}
         if not sent_role:
@@ -344,6 +413,13 @@ async def _transform_stream(
             delta["thinking_content"] = chunk.reasoning_content
         if chunk.content:
             delta["content"] = chunk.content
+
+        if (
+            metrics is not None
+            and metrics.first_token_at is None
+            and (chunk.content or chunk.reasoning_content or chunk.tool_calls)
+        ):
+            metrics.first_token_at = time.perf_counter()
 
         for tc in chunk.tool_calls:
             buf = tool_buffers.setdefault(
@@ -421,6 +497,29 @@ class RadianceBaseLLMEntity(Entity):
             or self.subentry.data.get(CONF_CHAT_MODEL)
             or self.subentry.data.get(CONF_IMAGE_MODEL)
             or self.subentry.data[CONF_MODEL]
+        )
+
+    @property
+    def _debug_log_prompts(self) -> bool:
+        """Return True if opt-in prompt debug logging is enabled for this subentry."""
+        return bool(
+            self.subentry.data.get(CONF_DEBUG_LOG_PROMPTS, DEFAULT_DEBUG_LOG_PROMPTS)
+        )
+
+    @property
+    def _debug_log_tools(self) -> bool:
+        """Return True if opt-in tool-schema debug logging is enabled for this subentry."""
+        return bool(
+            self.subentry.data.get(CONF_DEBUG_LOG_TOOLS, DEFAULT_DEBUG_LOG_TOOLS)
+        )
+
+    @property
+    def _debug_log_responses(self) -> bool:
+        """Return True if opt-in response debug logging is enabled for this subentry."""
+        return bool(
+            self.subentry.data.get(
+                CONF_DEBUG_LOG_RESPONSES, DEFAULT_DEBUG_LOG_RESPONSES
+            )
         )
 
     async def _async_convert_chat_log(
@@ -538,7 +637,7 @@ class RadianceBaseLLMEntity(Entity):
         )
         session_id = chat_log.conversation_id if send_session_id else None
 
-        for _iteration in range(MAX_TOOL_ITERATIONS):
+        for iteration in range(MAX_TOOL_ITERATIONS):
             messages = await self._async_convert_chat_log(chat_log)
             messages = _trim_messages(messages, max_history)
 
@@ -563,7 +662,80 @@ class RadianceBaseLLMEntity(Entity):
             if session_id:
                 payload["session_id"] = session_id
 
+            debug_enabled = LOGGER.isEnabledFor(logging.DEBUG)
+            if debug_enabled:
+                system_prompt = (
+                    messages[0]["content"]
+                    if messages
+                    and messages[0].get("role") == "system"
+                    and isinstance(messages[0].get("content"), str)
+                    else ""
+                )
+                prefix_hash = _compute_prefix_hash(system_prompt, tools)
+                req_params = {
+                    key: value
+                    for key, value in payload.items()
+                    if key
+                    not in (
+                        "model",
+                        "messages",
+                        "tools",
+                        "response_format",
+                        "session_id",
+                    )
+                }
+                if response_format is not None:
+                    req_params["response_format"] = response_format["json_schema"][
+                        "name"
+                    ]
+                LOGGER.debug(
+                    "Radiance chat request for %s (model=%s, iter=%d, messages=%d, "
+                    "tools=%d, prefix_hash=%s, session_id=%s, params=%s)",
+                    self.entity_id,
+                    model,
+                    iteration + 1,
+                    len(messages),
+                    len(tools) if tools else 0,
+                    prefix_hash,
+                    session_id,
+                    req_params,
+                )
+                if self._debug_log_prompts:
+                    LOGGER.debug(
+                        "Radiance chat messages for %s (model=%s, iter=%d): %s",
+                        self.entity_id,
+                        model,
+                        iteration + 1,
+                        json_dumps(_sanitize_messages_for_log(messages)),
+                    )
+                    if response_format is not None and not self._debug_log_tools:
+                        LOGGER.debug(
+                            "Radiance chat response_format for %s (model=%s): %s",
+                            self.entity_id,
+                            model,
+                            json_dumps(response_format),
+                        )
+                if self._debug_log_tools:
+                    if tools:
+                        LOGGER.debug(
+                            "Radiance chat tools for %s (model=%s, count=%d): %s",
+                            self.entity_id,
+                            model,
+                            len(tools),
+                            json_dumps(tools),
+                        )
+                    if response_format is not None:
+                        LOGGER.debug(
+                            "Radiance chat response_format for %s (model=%s): %s",
+                            self.entity_id,
+                            model,
+                            json_dumps(response_format),
+                        )
+
             last_usage: ChatUsage | None = None
+            stream_metrics = _StreamMetrics()
+            before_len = len(chat_log.content)
+            started = time.perf_counter()
 
             def _capture_usage(usage: ChatUsage) -> None:
                 nonlocal last_usage
@@ -572,7 +744,8 @@ class RadianceBaseLLMEntity(Entity):
             try:
                 stream = client.chat_completion_stream(payload, session_id=session_id)
                 async for _content in chat_log.async_add_delta_content_stream(
-                    self.entity_id, _transform_stream(stream, _capture_usage)
+                    self.entity_id,
+                    _transform_stream(stream, _capture_usage, stream_metrics),
                 ):
                     pass
             except RadianceModelLoadError as err:
@@ -585,6 +758,87 @@ class RadianceBaseLLMEntity(Entity):
                 raise HomeAssistantError(
                     f"Error talking to Radiance: {err.message}"
                 ) from err
+
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                duration_ms = round((time.perf_counter() - started) * 1000)
+                ttft_ms = (
+                    round((stream_metrics.first_token_at - started) * 1000)
+                    if stream_metrics.first_token_at is not None
+                    else None
+                )
+                new_items = chat_log.content[before_len:]
+                tool_call_names = [
+                    tc.tool_name
+                    for item in new_items
+                    if isinstance(item, conversation.AssistantContent)
+                    and item.tool_calls
+                    for tc in item.tool_calls
+                ]
+                LOGGER.debug(
+                    "Radiance chat response for %s (model=%s, iter=%d, finish=%s, "
+                    "ttft_ms=%s, duration_ms=%d, prompt_tokens=%s, cached_tokens=%s, "
+                    "output_tokens=%s, reasoning_tokens=%s, tool_calls=%s)",
+                    self.entity_id,
+                    model,
+                    iteration + 1,
+                    stream_metrics.finish_reason,
+                    ttft_ms,
+                    duration_ms,
+                    last_usage.prompt_tokens if last_usage else None,
+                    last_usage.cached_tokens if last_usage else None,
+                    last_usage.completion_tokens if last_usage else None,
+                    last_usage.reasoning_tokens if last_usage else None,
+                    tool_call_names,
+                )
+                if self._debug_log_responses:
+                    for item in new_items:
+                        if isinstance(item, conversation.AssistantContent):
+                            if item.thinking_content:
+                                LOGGER.debug(
+                                    "Radiance thinking response for %s (model=%s, iter=%d): %s",
+                                    self.entity_id,
+                                    model,
+                                    iteration + 1,
+                                    item.thinking_content,
+                                )
+                            if item.content:
+                                LOGGER.debug(
+                                    "Radiance assistant response for %s (model=%s, iter=%d): %s",
+                                    self.entity_id,
+                                    model,
+                                    iteration + 1,
+                                    item.content,
+                                )
+                            if item.tool_calls:
+                                LOGGER.debug(
+                                    "Radiance tool calls for %s (model=%s, iter=%d): %s",
+                                    self.entity_id,
+                                    model,
+                                    iteration + 1,
+                                    json_dumps(
+                                        [
+                                            {
+                                                "id": tc.id,
+                                                "name": tc.tool_name,
+                                                "args": tc.tool_args,
+                                            }
+                                            for tc in item.tool_calls
+                                        ]
+                                    ),
+                                )
+                        elif isinstance(item, conversation.ToolResultContent):
+                            LOGGER.debug(
+                                "Radiance tool result for %s (tool=%s, id=%s): %s",
+                                self.entity_id,
+                                item.tool_name,
+                                item.tool_call_id,
+                                json_dumps(
+                                    {
+                                        "data": item.result.data,
+                                        "error": item.result.error,
+                                    }
+                                ),
+                            )
 
             if last_usage is not None:
                 chat_log.async_trace(
@@ -767,6 +1021,11 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
             was_open = coordinator.is_model_open(model)
 
             if not force and mode == PREWARM_MODE_WHEN_LOADED and not was_open:
+                LOGGER.debug(
+                    "Skipping pre-warm for %s (model=%s is not loaded under when_loaded policy)",
+                    self.entity_id,
+                    model,
+                )
                 return False
 
             payload = await self._async_build_prewarm_payload(device_id=device_id)
@@ -779,7 +1038,42 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
             digest = self._warm_digest(boot_gen, model_gen, model, payload)
 
             if not force and digest == self._last_warm_key:
+                LOGGER.debug(
+                    "Skipping pre-warm for %s (model=%s already warmed for current prompt/generation)",
+                    self.entity_id,
+                    model,
+                )
                 return False
+
+            prefix_hash: str | None = None
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                prefix_hash = _compute_prefix_hash(payload.system_prompt, payload.tools)
+                LOGGER.debug(
+                    "Pre-warming Radiance prefix cache for %s (model=%s, prompt_chars=%d, "
+                    "tools=%d, prefix_hash=%s, device_id=%s, extra_params=%s)",
+                    self.entity_id,
+                    model,
+                    len(payload.system_prompt),
+                    len(payload.tools) if payload.tools else 0,
+                    prefix_hash,
+                    payload.device_id,
+                    payload.extra_params,
+                )
+                if self._debug_log_prompts:
+                    LOGGER.debug(
+                        "Radiance pre-warm system prompt for %s (model=%s): %s",
+                        self.entity_id,
+                        model,
+                        payload.system_prompt,
+                    )
+                if self._debug_log_tools and payload.tools:
+                    LOGGER.debug(
+                        "Radiance pre-warm tools for %s (model=%s, count=%d): %s",
+                        self.entity_id,
+                        model,
+                        len(payload.tools),
+                        json_dumps(payload.tools),
+                    )
 
             started = time.perf_counter()
             try:
@@ -822,9 +1116,12 @@ class RadiancePrewarmEntity(RadianceBaseLLMEntity):
             self.async_write_ha_state()
             self.entry.runtime_data.notify_warm_update(self.subentry.subentry_id)
             LOGGER.debug(
-                "Pre-warmed Radiance prefix cache for %s (model=%s, prompt_tokens=%s, cached=%s)",
+                "Pre-warmed Radiance prefix cache for %s (model=%s, prefix_hash=%s, "
+                "duration_ms=%d, prompt_tokens=%s, cached=%s)",
                 self.entity_id,
                 model,
+                prefix_hash,
+                status.duration_ms,
                 status.prompt_tokens,
                 resp.usage.cached_tokens if resp.usage else None,
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 from typing import TYPE_CHECKING
 
 from homeassistant.components import ai_task
@@ -13,6 +14,8 @@ import probatio
 
 from custom_components.radiance.const import (
     CONF_CHAT_MODEL,
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
     CONF_IMAGE_MODEL,
     CONF_IMAGE_SIZE,
     CONF_IMAGE_STEPS,
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from homeassistant.core import HomeAssistant
+    import pytest
 
     from .mock_radiance import MockRadianceServer
 
@@ -361,3 +365,67 @@ async def test_ai_task_cold_omni_model_updates_supported_features_when_loaded(
         loaded_state.attributes["supported_features"]
         & ai_task.AITaskEntityFeature.GENERATE_IMAGE
     )
+
+
+async def test_ai_task_image_and_evaluation_debug_logging(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Image and evaluation entities respect per-subentry debug logging toggles."""
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_AI_TASK_DATA,
+            title="Debug Image",
+            unique_id=None,
+            data={
+                CONF_IMAGE_MODEL: "qwen-image",
+                CONF_IMAGE_SIZE: "515x515",
+                CONF_DEBUG_LOG_PROMPTS: True,
+                CONF_DEBUG_LOG_RESPONSES: True,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_AI_TASK_EVALUATE,
+            title="Debug Eval",
+            unique_id=None,
+            data={
+                CONF_MODEL: "clef-2",
+                CONF_DEBUG_LOG_PROMPTS: True,
+                CONF_DEBUG_LOG_RESPONSES: True,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.radiance"):
+        caplog.clear()
+        mock_radiance.image_revised_prompt = "REVISED_NEON_CAT"
+        await ai_task.async_generate_image(
+            hass,
+            task_name="dbg_img",
+            entity_id="ai_task.debug_image",
+            instructions="DRAW_NEON_CAT",
+        )
+        img_logs = caplog.text
+        assert "size=515x515->512x512" in img_logs
+        assert "DRAW_NEON_CAT" in img_logs
+        assert "REVISED_NEON_CAT" in img_logs
+
+        caplog.clear()
+        await ai_task.async_evaluate(
+            hass,
+            task_name="dbg_eval",
+            entity_id="ai_task.debug_eval",
+            state={"temp_f": 72},
+            questions={
+                "is_warm": {
+                    "type": "noul",
+                    "instructions": "Is the room warm?",
+                }
+            },
+        )
+        eval_logs = caplog.text
+        assert "Radiance evaluation request for ai_task.debug_eval" in eval_logs
+        assert "Is the room warm?" in eval_logs
+        assert "Radiance evaluation answers for ai_task.debug_eval" in eval_logs

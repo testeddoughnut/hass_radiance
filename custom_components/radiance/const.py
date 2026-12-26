@@ -31,6 +31,7 @@ SECTION_IMAGE_SETTINGS: Final = "image_settings"
 SECTION_SPEECH_SETTINGS: Final = "speech_settings"
 SECTION_STREAMING_SETTINGS: Final = "streaming_settings"
 SECTION_RECOGNITION_CONTEXT: Final = "recognition_context"
+SECTION_DEBUG_LOGGING: Final = "debug_logging"
 
 # Subentry types
 SUBENTRY_CONVERSATION: Final = "conversation"
@@ -61,6 +62,9 @@ CONF_PARALLEL_TOOL_CALLS: Final = "parallel_tool_calls"
 CONF_SEND_SESSION_ID: Final = "send_session_id"
 CONF_CONTINUE_CONVERSATION: Final = "continue_conversation"
 CONF_PREWARM_MODE: Final = "prewarm_mode"
+CONF_DEBUG_LOG_PROMPTS: Final = "debug_log_prompts"
+CONF_DEBUG_LOG_TOOLS: Final = "debug_log_tools"
+CONF_DEBUG_LOG_RESPONSES: Final = "debug_log_responses"
 
 # Thinking mode options
 THINKING_MODE_DEFAULT: Final = "default"
@@ -140,6 +144,9 @@ DEFAULT_PARALLEL_TOOL_CALLS: Final = True
 DEFAULT_SEND_SESSION_ID: Final = True
 DEFAULT_CONTINUE_CONVERSATION: Final = True
 DEFAULT_PREWARM_MODE: Final = PREWARM_MODE_OFF
+DEFAULT_DEBUG_LOG_PROMPTS: Final = False
+DEFAULT_DEBUG_LOG_TOOLS: Final = False
+DEFAULT_DEBUG_LOG_RESPONSES: Final = False
 MAX_TOOL_ITERATIONS: Final = 10
 
 # Domain services

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
@@ -29,6 +31,9 @@ import pytest
 from custom_components.radiance.const import (
     ATTR_SATELLITE_DEVICE_ID,
     CONF_CONTINUE_CONVERSATION,
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
+    CONF_DEBUG_LOG_TOOLS,
     CONF_MODEL,
     CONF_PARALLEL_TOOL_CALLS,
     CONF_PREWARM_MODE,
@@ -41,6 +46,7 @@ from custom_components.radiance.const import (
     PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
     SECTION_ADVANCED_SETTINGS,
+    SECTION_DEBUG_LOGGING,
     SECTION_MODEL_SETTINGS,
     SECTION_REASONING_SETTINGS,
     SERVICE_WARM_CACHE,
@@ -685,6 +691,7 @@ async def test_conversation_reconfigure_updates_prompt_in_active_session(
                     CONF_CONTINUE_CONVERSATION: True,
                     CONF_PREWARM_MODE: PREWARM_MODE_OFF,
                 },
+                SECTION_DEBUG_LOGGING: {},
             },
         )
         await hass.async_block_till_done()
@@ -796,5 +803,244 @@ async def test_upstream_chat_log_prompt_cache_canary(hass: HomeAssistant) -> Non
         )
         assert "OLD INSTRUCTIONS" in current_prompt, canary_msg
         assert "NEW INSTRUCTIONS" not in current_prompt, canary_msg
+    finally:
+        unreg()
+
+
+async def test_conversation_debug_logging_baseline_and_opt_in_toggles(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Any,
+) -> None:
+    """Baseline debug logs emit compact summaries; toggles opt into prompts/tools/responses."""
+    img_path = tmp_path / "snap.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    class _PingTool(llm.Tool):
+        name = "ping_device"
+        description = "Ping a smart home device."
+        parameters = probatio.Schema({probatio.Required("target"): str})
+
+        async def async_call(
+            self,
+            hass: HomeAssistant,
+            tool_input: llm.ToolInput,
+            llm_context: llm.LLMContext,
+        ) -> llm.ToolResult:
+            return llm.ToolResult(
+                data={"status": "pong", "target": tool_input.tool_args["target"]}
+            )
+
+    class _GetDateTimeTool(llm.Tool):
+        name = "HassGetDateTime"
+        description = "Return the current date and time."
+        parameters = probatio.Schema({})
+
+        async def async_call(
+            self,
+            hass: HomeAssistant,
+            tool_input: llm.ToolInput,
+            llm_context: llm.LLMContext,
+        ) -> llm.ToolResult:
+            return llm.ToolResult(data={"time": "12:00:00"})
+
+    api = StaticTestAPI(
+        hass=hass,
+        id="debug_log_api",
+        name="Debug API",
+        api_prompt="STATIC_API_PROMPT_SENTINEL",
+        tools=[_PingTool(), _GetDateTimeTool()],
+    )
+    unreg = llm.async_register_api(hass, api)
+    try:
+        subentries = [
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_CONVERSATION,
+                title="Baseline Agent",
+                unique_id=None,
+                data={
+                    CONF_MODEL: "qwen4-35b",
+                    CONF_PROMPT: "BASELINE_SYS_SENTINEL",
+                    CONF_LLM_HASS_API: ["debug_log_api"],
+                    CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+                },
+            ),
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_CONVERSATION,
+                title="Verbose Agent",
+                unique_id=None,
+                data={
+                    CONF_MODEL: "qwen4-35b",
+                    CONF_PROMPT: "VERBOSE_SYS_SENTINEL",
+                    CONF_LLM_HASS_API: ["debug_log_api"],
+                    CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+                    CONF_DEBUG_LOG_PROMPTS: True,
+                    CONF_DEBUG_LOG_TOOLS: True,
+                    CONF_DEBUG_LOG_RESPONSES: True,
+                },
+            ),
+        ]
+
+        with caplog.at_level(logging.DEBUG, logger="custom_components.radiance"):
+            await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+            prewarm_logs = caplog.text
+            # Baseline pre-warm logs prefix_hash + token stats, NOT raw prompt/tools
+            assert "BASELINE_SYS_SENTINEL" not in prewarm_logs
+            # Verbose pre-warm logs system prompt AND full tool schema
+            assert "VERBOSE_SYS_SENTINEL" in prewarm_logs
+            assert "Ping a smart home device." in prewarm_logs
+
+            prewarm_hashes = re.findall(
+                r"Pre-warming Radiance prefix cache for conversation\.verbose_agent .*prefix_hash=([0-9a-f]{12})",
+                prewarm_logs,
+            )
+            assert len(prewarm_hashes) == 1
+
+            # Turn 1: Baseline agent (all opt-in toggles False)
+            caplog.clear()
+            await conversation.async_converse(
+                hass,
+                text="BASELINE_USER_MSG",
+                conversation_id="conv-base",
+                context=Context(),
+                agent_id="conversation.baseline_agent",
+            )
+            base_text = caplog.text
+            assert "Radiance chat request for conversation.baseline_agent" in base_text
+            assert "Radiance chat response for conversation.baseline_agent" in base_text
+            assert "BASELINE_SYS_SENTINEL" not in base_text
+            assert "BASELINE_USER_MSG" not in base_text
+            assert "Ping a smart home device." not in base_text
+            assert "Hello world!" not in base_text
+
+            # Turn 2: Verbose agent with tool call + thinking + attachment
+            caplog.clear()
+            mock_radiance.chat_response_queue = [
+                [
+                    {
+                        "id": "cmpl-dbg-1",
+                        "model": "qwen4-35b",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "reasoning_content": "NEED_TO_PING",
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "cmpl-dbg-1",
+                        "model": "qwen4-35b",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_dbg",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "ping_device",
+                                                "arguments": '{"target": "lamp"}',
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                ],
+                [
+                    {
+                        "id": "cmpl-dbg-2",
+                        "model": "qwen4-35b",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": "VERBOSE_FINAL_REPLY",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                ],
+            ]
+            with (
+                chat_session.async_get_chat_session(
+                    hass, "conv-verb", context=Context()
+                ) as session,
+                conversation.async_get_chat_log(hass, session) as chat_log,
+            ):
+                chat_log.async_add_user_content(
+                    conversation.UserContent(
+                        content="VERBOSE_USER_MSG",
+                        attachments=[
+                            conversation.Attachment(
+                                media_content_id="media-source://test/snap.png",
+                                mime_type="image/png",
+                                path=img_path,
+                            )
+                        ],
+                    )
+                )
+                entity = hass.data["conversation"].get_entity(
+                    "conversation.verbose_agent"
+                )
+                assert entity is not None
+                await chat_log.async_provide_llm_data(
+                    llm.LLMContext(
+                        platform=DOMAIN,
+                        context=Context(),
+                        language="en",
+                        assistant=conversation.DOMAIN,
+                        device_id=None,
+                        agent_id="conversation.verbose_agent",
+                    ),
+                    ["debug_log_api"],
+                    "VERBOSE_SYS_SENTINEL",
+                    None,
+                )
+                await entity._async_handle_chat_log(chat_log)
+
+            verb_text = caplog.text
+            assert "VERBOSE_SYS_SENTINEL" in verb_text
+            assert "VERBOSE_USER_MSG" in verb_text
+            # Base64 payload is redacted to a compact size placeholder
+            assert "<data:image/png;base64," in verb_text
+            assert "iVBORw0KGgo" not in verb_text
+            # Tools and responses (thinking, tool call, tool result, assistant reply)
+            assert "Ping a smart home device." in verb_text
+            assert "NEED_TO_PING" in verb_text
+            assert "ping_device" in verb_text
+            assert '"status":"pong"' in verb_text
+            assert "VERBOSE_FINAL_REPLY" in verb_text
+
+            # Prefix hash on live turn matches pre-warm hash (same prompt + tools)
+            live_hashes = re.findall(
+                r"Radiance chat request for conversation\.verbose_agent .*prefix_hash=([0-9a-f]{12})",
+                verb_text,
+            )
+            assert live_hashes[0] == prewarm_hashes[0]
+
+        # With logger at INFO, even verbose agent emits zero DEBUG logs
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="custom_components.radiance"):
+            await conversation.async_converse(
+                hass,
+                text="SILENT_AT_INFO",
+                conversation_id="conv-info",
+                context=Context(),
+                agent_id="conversation.verbose_agent",
+            )
+            assert "SILENT_AT_INFO" not in caplog.text
+            assert "VERBOSE_SYS_SENTINEL" not in caplog.text
     finally:
         unreg()

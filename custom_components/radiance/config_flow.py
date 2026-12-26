@@ -66,6 +66,9 @@ from .const import (
     CONF_CHAT_MODEL,
     CONF_CLEAR_API_KEY,
     CONF_CONTINUE_CONVERSATION,
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
+    CONF_DEBUG_LOG_TOOLS,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
     CONF_IMAGE_MODEL,
@@ -97,6 +100,9 @@ from .const import (
     DEFAULT_AI_TASK_NAME,
     DEFAULT_CONTINUE_CONVERSATION,
     DEFAULT_CONVERSATION_NAME,
+    DEFAULT_DEBUG_LOG_PROMPTS,
+    DEFAULT_DEBUG_LOG_RESPONSES,
+    DEFAULT_DEBUG_LOG_TOOLS,
     DEFAULT_ENABLE_FLEET_MONITORING,
     DEFAULT_EVALUATION_NAME,
     DEFAULT_IMAGE_SIZE,
@@ -121,6 +127,7 @@ from .const import (
     PREWARM_MODE_WHEN_LOADED,
     REASONING_EFFORT_OPTIONS,
     SECTION_ADVANCED_SETTINGS,
+    SECTION_DEBUG_LOGGING,
     SECTION_IMAGE_SETTINGS,
     SECTION_MODEL_SETTINGS,
     SECTION_REASONING_SETTINGS,
@@ -174,6 +181,18 @@ _CONVERSATION_SECTION_MAP: dict[str, tuple[str, ...]] = {
         CONF_CONTINUE_CONVERSATION,
         CONF_PREWARM_MODE,
     ),
+    SECTION_DEBUG_LOGGING: (
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_TOOLS,
+        CONF_DEBUG_LOG_RESPONSES,
+    ),
+}
+
+_EVALUATION_SECTION_MAP: dict[str, tuple[str, ...]] = {
+    SECTION_DEBUG_LOGGING: (
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_RESPONSES,
+    ),
 }
 
 _TTS_SECTION_MAP: dict[str, tuple[str, ...]] = {
@@ -182,6 +201,7 @@ _TTS_SECTION_MAP: dict[str, tuple[str, ...]] = {
         CONF_SPLIT_GRANULARITY,
         CONF_LANGUAGE,
     ),
+    SECTION_DEBUG_LOGGING: (CONF_DEBUG_LOG_PROMPTS,),
 }
 
 _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
@@ -194,6 +214,10 @@ _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
         CONF_STT_PROMPT,
         CONF_STT_KEYWORDS,
         CONF_STT_PRESEED_TARGETS,
+    ),
+    SECTION_DEBUG_LOGGING: (
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_RESPONSES,
     ),
 }
 
@@ -300,6 +324,35 @@ def _flatten_section_data(
         else:
             result[key] = value
     return result
+
+
+def _build_debug_logging_section(
+    *,
+    include_tools: bool = False,
+    include_responses: bool = True,
+) -> section:
+    """Build the collapsed per-subentry debug logging options section."""
+    fields: dict[Any, Any] = {
+        probatio.Required(
+            CONF_DEBUG_LOG_PROMPTS,
+            default=DEFAULT_DEBUG_LOG_PROMPTS,
+        ): BooleanSelector(),
+    }
+    if include_tools:
+        fields[
+            probatio.Required(
+                CONF_DEBUG_LOG_TOOLS,
+                default=DEFAULT_DEBUG_LOG_TOOLS,
+            )
+        ] = BooleanSelector()
+    if include_responses:
+        fields[
+            probatio.Required(
+                CONF_DEBUG_LOG_RESPONSES,
+                default=DEFAULT_DEBUG_LOG_RESPONSES,
+            )
+        ] = BooleanSelector()
+    return section(probatio.Schema(fields), options=SectionConfig(collapsed=True))
 
 
 def _prewarm_mode_selector() -> SelectSelector:
@@ -1046,6 +1099,10 @@ class RadianceConversationSubentryFlow(_BaseLLMSubentryFlow):
                     include_parallel_tools=True,
                     include_continue_conversation=True,
                 ),
+                probatio.Required(SECTION_DEBUG_LOGGING): _build_debug_logging_section(
+                    include_tools=True,
+                    include_responses=True,
+                ),
             }
         )
 
@@ -1250,6 +1307,23 @@ class RadianceAITaskSubentryFlow(_BaseLLMSubentryFlow):
         else:
             schema.update(self._build_image_fields(fixed_steps=fixed_image_steps))
 
+        section_map[SECTION_DEBUG_LOGGING] = (
+            (
+                CONF_DEBUG_LOG_PROMPTS,
+                CONF_DEBUG_LOG_TOOLS,
+                CONF_DEBUG_LOG_RESPONSES,
+            )
+            if supports_tools
+            else (
+                CONF_DEBUG_LOG_PROMPTS,
+                CONF_DEBUG_LOG_RESPONSES,
+            )
+        )
+        schema[probatio.Required(SECTION_DEBUG_LOGGING)] = _build_debug_logging_section(
+            include_tools=supports_tools,
+            include_responses=True,
+        )
+
         errors: dict[str, str] = {}
         if user_input is not None:
             data = _flatten_section_data(user_input, section_map)
@@ -1329,7 +1403,7 @@ class RadianceEvaluationSubentryFlow(_BaseRadianceSubentryFlow):
             return self.async_abort(reason="cannot_connect")
 
         if user_input is not None:
-            data = dict(user_input)
+            data = _flatten_section_data(user_input, _EVALUATION_SECTION_MAP)
             title = data.pop(CONF_NAME, None) if self._is_new else None
             return self._finish_subentry(title, data)
 
@@ -1346,11 +1420,16 @@ class RadianceEvaluationSubentryFlow(_BaseRadianceSubentryFlow):
                 mode=SelectSelectorMode.DROPDOWN,
             )
         )
+        schema[probatio.Required(SECTION_DEBUG_LOGGING)] = _build_debug_logging_section(
+            include_tools=False,
+            include_responses=True,
+        )
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema), current
+                probatio.Schema(schema),
+                _nest_section_data(current, _EVALUATION_SECTION_MAP),
             ),
         )
 
@@ -1469,6 +1548,10 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
                         }
                     ),
                     options=SectionConfig(collapsed=True),
+                ),
+                probatio.Required(SECTION_DEBUG_LOGGING): _build_debug_logging_section(
+                    include_tools=False,
+                    include_responses=False,
                 ),
             }
         )
@@ -1661,6 +1744,10 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                         }
                     ),
                     options=SectionConfig(collapsed=True),
+                ),
+                probatio.Required(SECTION_DEBUG_LOGGING): _build_debug_logging_section(
+                    include_tools=False,
+                    include_responses=True,
                 ),
             }
         )

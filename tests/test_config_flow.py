@@ -33,6 +33,9 @@ from custom_components.radiance.const import (
     CONF_CHAT_MODEL,
     CONF_CLEAR_API_KEY,
     CONF_CONTINUE_CONVERSATION,
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
+    CONF_DEBUG_LOG_TOOLS,
     CONF_ENABLE_FLEET_MONITORING,
     CONF_IMAGE_GUIDANCE,
     CONF_IMAGE_MODEL,
@@ -61,6 +64,7 @@ from custom_components.radiance.const import (
     PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
     SECTION_ADVANCED_SETTINGS,
+    SECTION_DEBUG_LOGGING,
     SECTION_IMAGE_SETTINGS,
     SECTION_MODEL_SETTINGS,
     SECTION_REASONING_SETTINGS,
@@ -337,6 +341,7 @@ async def test_subentry_flows_all_five_types(
                 CONF_CONTINUE_CONVERSATION: False,
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert conv_res["type"] is FlowResultType.CREATE_ENTRY
@@ -392,6 +397,7 @@ async def test_subentry_flows_all_five_types(
                 CONF_PARALLEL_TOOL_CALLS: True,
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert task_res["type"] is FlowResultType.CREATE_ENTRY
@@ -409,7 +415,11 @@ async def test_subentry_flows_all_five_types(
     assert eval_flow["type"] is FlowResultType.FORM
     eval_res = await hass.config_entries.subentries.async_configure(
         eval_flow["flow_id"],
-        {CONF_NAME: "Clef Eval", CONF_MODEL: "clef-2"},
+        {
+            CONF_NAME: "Clef Eval",
+            CONF_MODEL: "clef-2",
+            SECTION_DEBUG_LOGGING: {},
+        },
     )
     assert eval_res["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
@@ -438,6 +448,7 @@ async def test_subentry_flows_all_five_types(
                 CONF_STREAMING: True,
                 CONF_SPLIT_GRANULARITY: SPLIT_GRANULARITY_CLAUSE,
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert tts_res["type"] is FlowResultType.CREATE_ENTRY
@@ -494,6 +505,7 @@ async def test_subentry_flows_all_five_types(
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
             SECTION_RECOGNITION_CONTEXT: {},
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_err["type"] is FlowResultType.FORM
@@ -519,6 +531,7 @@ async def test_subentry_flows_all_five_types(
                     TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
                 },
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
@@ -569,7 +582,7 @@ async def test_ai_task_capability_aware_options(
     assert SECTION_MODEL_SETTINGS in text_fields
     assert SECTION_REASONING_SETTINGS in text_fields
 
-    # 2. Image-only model (non-fixed steps) -> ONLY image fields at top level
+    # 2. Image-only model (non-fixed steps) -> ONLY image fields + debug logging section
     img_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_AI_TASK_DATA),
         context={"source": config_entries.SOURCE_USER},
@@ -580,7 +593,12 @@ async def test_ai_task_capability_aware_options(
     )
     assert img_opts["step_id"] == "options"
     img_fields = _schema_fields(img_opts["data_schema"])
-    assert set(img_fields) == {CONF_IMAGE_SIZE, CONF_IMAGE_STEPS, CONF_IMAGE_GUIDANCE}
+    assert set(img_fields) == {
+        CONF_IMAGE_SIZE,
+        CONF_IMAGE_STEPS,
+        CONF_IMAGE_GUIDANCE,
+        SECTION_DEBUG_LOGGING,
+    }
     assert SECTION_MODEL_SETTINGS not in img_fields
     assert SECTION_REASONING_SETTINGS not in img_fields
     assert CONF_LLM_HASS_API not in img_fields
@@ -588,20 +606,30 @@ async def test_ai_task_capability_aware_options(
     # Invalid custom image size is rejected before saving
     bad_size = await hass.config_entries.subentries.async_configure(
         img_opts["flow_id"],
-        {CONF_IMAGE_SIZE: "not-a-size", CONF_IMAGE_STEPS: 20},
+        {
+            CONF_IMAGE_SIZE: "not-a-size",
+            CONF_IMAGE_STEPS: 20,
+            SECTION_DEBUG_LOGGING: {},
+        },
     )
     assert bad_size["type"] is FlowResultType.FORM
     assert bad_size["errors"]["base"] == "invalid_image_size"
 
     img_res = await hass.config_entries.subentries.async_configure(
         img_opts["flow_id"],
-        {CONF_IMAGE_SIZE: "768x768", CONF_IMAGE_STEPS: 20},
+        {
+            CONF_IMAGE_SIZE: "768x768",
+            CONF_IMAGE_STEPS: 20,
+            SECTION_DEBUG_LOGGING: {},
+        },
     )
     assert img_res["type"] is FlowResultType.CREATE_ENTRY
     assert img_res["data"] == {
         CONF_IMAGE_MODEL: "qwen-image",
         CONF_IMAGE_SIZE: "768x768",
         CONF_IMAGE_STEPS: 20,
+        CONF_DEBUG_LOG_PROMPTS: False,
+        CONF_DEBUG_LOG_RESPONSES: False,
     }
     await hass.async_block_till_done()
 
@@ -616,7 +644,11 @@ async def test_ai_task_capability_aware_options(
     )
     fixed_fields = _schema_fields(fixed_opts["data_schema"])
     assert CONF_IMAGE_STEPS not in fixed_fields
-    assert set(fixed_fields) == {CONF_IMAGE_SIZE, CONF_IMAGE_GUIDANCE}
+    assert set(fixed_fields) == {
+        CONF_IMAGE_SIZE,
+        CONF_IMAGE_GUIDANCE,
+        SECTION_DEBUG_LOGGING,
+    }
 
 
 async def test_llm_api_admin_labels_and_stale_pruning(
@@ -715,6 +747,7 @@ async def test_field_visibility_strips_hidden_dependent_fields(
                 CONF_CONTINUE_CONVERSATION: True,
                 CONF_PREWARM_MODE: PREWARM_MODE_OFF,
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert conv_res["type"] is FlowResultType.CREATE_ENTRY
@@ -741,6 +774,7 @@ async def test_field_visibility_strips_hidden_dependent_fields(
                 CONF_PREWARM_MODE: PREWARM_MODE_OFF,
             },
             SECTION_RECOGNITION_CONTEXT: {},
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
@@ -831,6 +865,7 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
             SECTION_RECOGNITION_CONTEXT: {
                 CONF_STT_PRESEED_TARGETS: {},
             },
+            SECTION_DEBUG_LOGGING: {},
         },
     )
     assert cleared["type"] is FlowResultType.ABORT
@@ -854,3 +889,92 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
         for k in ctx_sec_2.schema.schema
     }
     assert ctx_suggested_2[CONF_STT_PRESEED_TARGETS] is None
+
+
+async def test_subentry_debug_logging_sections_and_reconfigure(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Every subentry exposes a collapsed debug_logging section tailored to its type."""
+    entry = await setup_radiance_entry(hass, mock_radiance)
+
+    # Conversation: prompts + tools + responses, collapsed by default
+    conv_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_CONVERSATION),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    conv_dbg = _schema_fields(conv_flow["data_schema"])[SECTION_DEBUG_LOGGING]
+    assert isinstance(conv_dbg, section)
+    assert conv_dbg.options["collapsed"] is True
+    assert set(_schema_fields(conv_dbg.schema)) == {
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_TOOLS,
+        CONF_DEBUG_LOG_RESPONSES,
+    }
+    conv_res = await hass.config_entries.subentries.async_configure(
+        conv_flow["flow_id"],
+        {
+            CONF_NAME: "Debug Agent",
+            CONF_MODEL: "qwen4-35b",
+            SECTION_MODEL_SETTINGS: {},
+            SECTION_REASONING_SETTINGS: {CONF_THINKING_MODE: THINKING_MODE_DEFAULT},
+            SECTION_ADVANCED_SETTINGS: {
+                CONF_PARALLEL_TOOL_CALLS: True,
+                CONF_SEND_SESSION_ID: True,
+                CONF_CONTINUE_CONVERSATION: True,
+                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
+            },
+            SECTION_DEBUG_LOGGING: {
+                CONF_DEBUG_LOG_PROMPTS: True,
+                CONF_DEBUG_LOG_TOOLS: True,
+                CONF_DEBUG_LOG_RESPONSES: False,
+            },
+        },
+    )
+    assert conv_res["type"] is FlowResultType.CREATE_ENTRY
+    assert SECTION_DEBUG_LOGGING not in conv_res["data"]
+    assert conv_res["data"][CONF_DEBUG_LOG_PROMPTS] is True
+    assert conv_res["data"][CONF_DEBUG_LOG_TOOLS] is True
+    assert conv_res["data"][CONF_DEBUG_LOG_RESPONSES] is False
+    await hass.async_block_till_done()
+
+    # Reconfigure re-nests saved debug logging toggles
+    subentry_id = next(iter(entry.subentries))
+    reconf = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_CONVERSATION),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": subentry_id,
+        },
+    )
+    reconf_dbg = _schema_fields(reconf["data_schema"])[SECTION_DEBUG_LOGGING]
+    suggested = {
+        getattr(k, "schema", k): getattr(k, "description", None)
+        for k in reconf_dbg.schema.schema
+    }
+    assert suggested[CONF_DEBUG_LOG_PROMPTS] == {"suggested_value": True}
+    assert suggested[CONF_DEBUG_LOG_TOOLS] == {"suggested_value": True}
+    assert suggested[CONF_DEBUG_LOG_RESPONSES] == {"suggested_value": False}
+
+    # TTS: prompts only (no tools or responses toggle)
+    tts_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TTS),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    tts_dbg = _schema_fields(tts_flow["data_schema"])[SECTION_DEBUG_LOGGING]
+    assert isinstance(tts_dbg, section)
+    assert tts_dbg.options["collapsed"] is True
+    assert set(_schema_fields(tts_dbg.schema)) == {CONF_DEBUG_LOG_PROMPTS}
+
+    # STT & Evaluation: prompts + responses (no tools toggle)
+    for sub_type in (SUBENTRY_STT, SUBENTRY_AI_TASK_EVALUATE):
+        flow = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, sub_type),
+            context={"source": config_entries.SOURCE_USER},
+        )
+        dbg_sec = _schema_fields(flow["data_schema"])[SECTION_DEBUG_LOGGING]
+        assert isinstance(dbg_sec, section)
+        assert dbg_sec.options["collapsed"] is True
+        assert set(_schema_fields(dbg_sec.schema)) == {
+            CONF_DEBUG_LOG_PROMPTS,
+            CONF_DEBUG_LOG_RESPONSES,
+        }

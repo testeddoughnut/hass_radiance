@@ -12,6 +12,7 @@ from .const import (
     CONF_CONTINUE_CONVERSATION,
     DEFAULT_CONTINUE_CONVERSATION,
     DOMAIN,
+    LOGGER,
     SUBENTRY_CONVERSATION,
 )
 from .entity import (
@@ -178,6 +179,11 @@ class RadianceConversationEntity(
             chat_log.llm_api is not None
             or getattr(chat_log, "_llm_api_key", None) is not None
         ):
+            LOGGER.debug(
+                "Invalidating cached ChatLog system prompt for %s (conversation_id=%s)",
+                self.entity_id,
+                conv_id,
+            )
             chat_log.llm_api = None
             if hasattr(chat_log, "_llm_api_key"):
                 chat_log._llm_api_key = None
@@ -202,5 +208,10 @@ class RadianceConversationEntity(
         if not bool(
             options.get(CONF_CONTINUE_CONVERSATION, DEFAULT_CONTINUE_CONVERSATION)
         ):
+            if result.continue_conversation:
+                LOGGER.debug(
+                    "Suppressing follow-up listening for %s (continue_conversation disabled)",
+                    self.entity_id,
+                )
             result.continue_conversation = False
         return result

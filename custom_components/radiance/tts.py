@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import time
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components.tts import (
@@ -132,6 +134,12 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
         self._voices_fetched = True
         if voices.all_voices:
             self._voices = [Voice(v, v) for v in voices.all_voices]
+        LOGGER.debug(
+            "Discovered %d voices for Radiance TTS %s (model=%s)",
+            len(self._voices),
+            self.entity_id,
+            self.model_id,
+        )
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -247,6 +255,10 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
     ) -> TTSAudioResponse:
         """Stream LLM text deltas over WS /v1/audio/speech/stream into WAV audio."""
         if not self._streaming_enabled:
+            LOGGER.debug(
+                "TTS %s using batch HTTP mode (streaming disabled)",
+                self.entity_id,
+            )
             return await super().async_stream_tts_audio(request)
 
         client = self.entry.runtime_data.client
@@ -254,22 +266,78 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
         voice = self._resolve_voice(request.options)
         instructions = self._resolve_instructions(request.options)
         split_granularity = self._resolve_split_granularity()
+        log_prompts = self._debug_log_prompts
+        debug_enabled = LOGGER.isEnabledFor(logging.DEBUG)
+
+        if debug_enabled:
+            LOGGER.debug(
+                "Radiance streaming TTS request for %s (model=%s, voice=%s, "
+                "split_granularity=%s, has_instructions=%s)",
+                self.entity_id,
+                model,
+                voice,
+                split_granularity,
+                bool(instructions),
+            )
+            if log_prompts:
+                LOGGER.debug(
+                    "Radiance streaming TTS instructions for %s (model=%s): %s",
+                    self.entity_id,
+                    model,
+                    instructions if instructions is not None else "<none>",
+                )
+
+        logged_text_parts: list[str] = []
+        message_gen = request.message_gen
+        if debug_enabled and log_prompts:
+
+            async def _tee_text() -> AsyncGenerator[str]:
+                async for text_chunk in request.message_gen:
+                    logged_text_parts.append(text_chunk)
+                    yield text_chunk
+
+            message_gen = _tee_text()
 
         async def _data_gen() -> AsyncGenerator[bytes]:
+            started = time.perf_counter()
+            ttfa_ms: int | None = None
+            total_bytes = 0
             try:
                 async for chunk in client.stream_speech(
                     model,
-                    request.message_gen,
+                    message_gen,
                     voice=voice,
                     instructions=instructions,
                     split_granularity=split_granularity,
                     wrap_wav=True,
                 ):
+                    if ttfa_ms is None and chunk:
+                        ttfa_ms = round((time.perf_counter() - started) * 1000)
+                    total_bytes += len(chunk)
                     yield chunk
             except RadianceError as err:
                 raise HomeAssistantError(
                     f"Radiance streaming TTS failed: {err.message}"
                 ) from err
+            finally:
+                if LOGGER.isEnabledFor(logging.DEBUG):
+                    duration_ms = round((time.perf_counter() - started) * 1000)
+                    LOGGER.debug(
+                        "Radiance streaming TTS completed for %s (model=%s, "
+                        "ttfa_ms=%s, duration_ms=%d, bytes=%d)",
+                        self.entity_id,
+                        model,
+                        ttfa_ms,
+                        duration_ms,
+                        total_bytes,
+                    )
+                    if log_prompts and logged_text_parts:
+                        LOGGER.debug(
+                            "Radiance streaming TTS text for %s (model=%s): %s",
+                            self.entity_id,
+                            model,
+                            "".join(logged_text_parts),
+                        )
 
         return TTSAudioResponse("wav", _data_gen())
 
@@ -285,17 +353,53 @@ class RadianceTTSEntity(TextToSpeechEntity, RadianceBaseLLMEntity):
             if isinstance(configured_lang, str) and configured_lang.strip()
             else None
         )
+        voice = self._resolve_voice(options)
+        instructions = self._resolve_instructions(options)
+        split_granularity = self._resolve_split_granularity()
+        started = time.perf_counter()
+
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                "Radiance batch TTS request for %s (model=%s, voice=%s, language=%s, "
+                "split_granularity=%s, text_chars=%d, has_instructions=%s)",
+                self.entity_id,
+                self.model_id,
+                voice,
+                lang_param,
+                split_granularity,
+                len(message),
+                bool(instructions),
+            )
+            if self._debug_log_prompts:
+                LOGGER.debug(
+                    "Radiance batch TTS prompt for %s (model=%s, instructions=%r): %s",
+                    self.entity_id,
+                    self.model_id,
+                    instructions,
+                    message,
+                )
+
         try:
             audio_bytes = await client.synthesize_speech(
                 self.model_id,
                 message,
-                voice=self._resolve_voice(options),
-                instructions=self._resolve_instructions(options),
+                voice=voice,
+                instructions=instructions,
                 language=lang_param,
-                split_granularity=self._resolve_split_granularity(),
+                split_granularity=split_granularity,
                 response_format="wav",
             )
         except RadianceError as err:
             raise HomeAssistantError(f"Radiance TTS failed: {err.message}") from err
+
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            LOGGER.debug(
+                "Radiance batch TTS completed for %s (model=%s, duration_ms=%d, bytes=%d)",
+                self.entity_id,
+                self.model_id,
+                duration_ms,
+                len(audio_bytes),
+            )
 
         return "wav", audio_bytes

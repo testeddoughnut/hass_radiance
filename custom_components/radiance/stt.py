@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from difflib import SequenceMatcher
+import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import stt
@@ -445,7 +447,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         text = str(rendered).strip()
         return text or None, uses_keywords
 
-    def _resolve_keywords(self) -> list[str] | None:
+    def _resolve_keywords_with_counts(self) -> tuple[list[str] | None, int, int]:
+        """Resolve deduplicated keywords and return (keywords, custom_count, preseeded_count)."""
         seen: set[str] = set()
         keywords: list[str] = []
 
@@ -463,12 +466,18 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             for part in raw:
                 if isinstance(part, str):
                     _add(part)
+        custom_count = len(keywords)
 
         raw_targets = self.subentry.data.get(CONF_STT_PRESEED_TARGETS)
         if isinstance(raw_targets, Mapping):
             self._add_target_keywords(raw_targets, _add)
+        preseeded_count = len(keywords) - custom_count
 
-        return keywords or None
+        return keywords or None, custom_count, preseeded_count
+
+    def _resolve_keywords(self) -> list[str] | None:
+        keywords, _, _ = self._resolve_keywords_with_counts()
+        return keywords
 
     def _add_target_keywords(
         self,
@@ -608,15 +617,31 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                     self.model_id,
                     text,
                 )
+            elif self._debug_log_responses and LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    "Suppressed partial STT context-echo for %s (model=%s): %.120r",
+                    self.entity_id,
+                    self.model_id,
+                    text,
+                )
             return ""
         trimmed = _strip_trailing_keyword_echo(text, keywords=keywords)
-        if trimmed != text and not is_partial:
-            LOGGER.warning(
-                "Trimmed likely STT trailing keyword-echo hallucination for %s: %.120r -> %.120r",
-                self.model_id,
-                text,
-                trimmed,
-            )
+        if trimmed != text:
+            if not is_partial:
+                LOGGER.warning(
+                    "Trimmed likely STT trailing keyword-echo hallucination for %s: %.120r -> %.120r",
+                    self.model_id,
+                    text,
+                    trimmed,
+                )
+            elif self._debug_log_responses and LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    "Trimmed partial STT keyword-echo for %s (model=%s): %.120r -> %.120r",
+                    self.entity_id,
+                    self.model_id,
+                    text,
+                    trimmed,
+                )
         return trimmed
 
     @override
@@ -656,24 +681,61 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
     ) -> AsyncGenerator[stt.PartialSpeechResult | stt.SpeechResult]:
         """Stream audio over WS /v1/realtime yielding live partials and final text."""
         if not self._can_use_realtime(metadata):
+            LOGGER.debug(
+                "STT %s using batch HTTP fallback (streaming=%s, format=%s, codec=%s, "
+                "bit_rate=%s, channel=%s)",
+                self.entity_id,
+                bool(self.subentry.data.get(CONF_STREAMING, DEFAULT_STT_STREAMING)),
+                metadata.format.value,
+                metadata.codec.value,
+                metadata.bit_rate.value,
+                metadata.channel.value,
+            )
             yield await self.async_process_audio_stream(metadata, stream)
             return
 
         client = self.entry.runtime_data.client
         delay = str(self.subentry.data.get(CONF_STT_DELAY, DEFAULT_STT_DELAY))
         yielded_final = False
+        started = time.perf_counter()
 
         try:
-            keywords = self._resolve_keywords()
+            keywords, custom_kw_count, preseeded_kw_count = (
+                self._resolve_keywords_with_counts()
+            )
             prompt, uses_keywords = self._resolve_prompt(keywords)
             combined_prompt = self._combine_context_prompt(
                 prompt, keywords, prompt_uses_keywords=uses_keywords
             )
+            language = self._resolve_language(metadata)
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    "Radiance realtime STT request for %s (model=%s, sample_rate=%d, "
+                    "language=%s, delay=%s, prompt_chars=%d, keywords=%d "
+                    "[custom=%d, preseeded=%d], prompt_uses_keywords=%s)",
+                    self.entity_id,
+                    self.model_id,
+                    metadata.sample_rate.value,
+                    language,
+                    delay,
+                    len(combined_prompt) if combined_prompt else 0,
+                    len(keywords) if keywords else 0,
+                    custom_kw_count,
+                    preseeded_kw_count,
+                    uses_keywords,
+                )
+                if self._debug_log_prompts:
+                    LOGGER.debug(
+                        "Radiance realtime STT prompt for %s (model=%s): %s",
+                        self.entity_id,
+                        self.model_id,
+                        combined_prompt if combined_prompt is not None else "<none>",
+                    )
             async for event in client.stream_transcription(
                 self.model_id,
                 stream,
                 sample_rate=metadata.sample_rate.value,
-                language=self._resolve_language(metadata),
+                language=language,
                 prompt=combined_prompt,
                 delay=delay,
             ):
@@ -693,6 +755,23 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                         prompt=prompt,
                         keywords=keywords,
                     )
+                    if LOGGER.isEnabledFor(logging.DEBUG):
+                        duration_ms = round((time.perf_counter() - started) * 1000)
+                        LOGGER.debug(
+                            "Radiance realtime STT completed for %s (model=%s, "
+                            "duration_ms=%d, chars=%d)",
+                            self.entity_id,
+                            self.model_id,
+                            duration_ms,
+                            len(cleaned),
+                        )
+                        if self._debug_log_responses:
+                            LOGGER.debug(
+                                "Radiance realtime STT transcript for %s (model=%s): %r",
+                                self.entity_id,
+                                self.model_id,
+                                cleaned,
+                            )
                     yield stt.SpeechResult(
                         cleaned,
                         stt.SpeechResultState.SUCCESS,
@@ -703,6 +782,15 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             return
 
         if not yielded_final:
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                duration_ms = round((time.perf_counter() - started) * 1000)
+                LOGGER.debug(
+                    "Radiance realtime STT completed for %s (model=%s, "
+                    "duration_ms=%d, chars=0)",
+                    self.entity_id,
+                    self.model_id,
+                    duration_ms,
+                )
             yield stt.SpeechResult("", stt.SpeechResultState.SUCCESS)
 
     @override
@@ -712,6 +800,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         stream: AsyncIterable[bytes],
     ) -> stt.SpeechResult:
         """Transcribe buffered audio via POST /v1/audio/transcriptions."""
+        started = time.perf_counter()
         audio_bytes = bytearray()
         async for chunk in stream:
             audio_bytes.extend(chunk)
@@ -734,21 +823,64 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             content_type = f"audio/{metadata.format.value}"
 
         try:
-            keywords = self._resolve_keywords()
+            keywords, custom_kw_count, preseeded_kw_count = (
+                self._resolve_keywords_with_counts()
+            )
             prompt, uses_keywords = self._resolve_prompt(keywords)
+            combined_prompt = self._combine_context_prompt(
+                prompt, keywords, prompt_uses_keywords=uses_keywords
+            )
+            language = self._resolve_language(metadata)
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    "Radiance batch STT request for %s (model=%s, bytes=%d, "
+                    "content_type=%s, language=%s, prompt_chars=%d, keywords=%d "
+                    "[custom=%d, preseeded=%d], prompt_uses_keywords=%s)",
+                    self.entity_id,
+                    self.model_id,
+                    len(upload_bytes),
+                    content_type,
+                    language,
+                    len(combined_prompt) if combined_prompt else 0,
+                    len(keywords) if keywords else 0,
+                    custom_kw_count,
+                    preseeded_kw_count,
+                    uses_keywords,
+                )
+                if self._debug_log_prompts:
+                    LOGGER.debug(
+                        "Radiance batch STT prompt for %s (model=%s): %s",
+                        self.entity_id,
+                        self.model_id,
+                        combined_prompt if combined_prompt is not None else "<none>",
+                    )
             text = await self.entry.runtime_data.client.transcribe_audio(
                 self.model_id,
                 upload_bytes,
                 filename=filename,
                 content_type=content_type,
-                language=self._resolve_language(metadata),
-                prompt=self._combine_context_prompt(
-                    prompt, keywords, prompt_uses_keywords=uses_keywords
-                ),
+                language=language,
+                prompt=combined_prompt,
             )
         except (RadianceError, HomeAssistantError) as err:
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)
             return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
 
         cleaned = self._filter_echo(text, prompt=prompt, keywords=keywords)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            LOGGER.debug(
+                "Radiance batch STT completed for %s (model=%s, duration_ms=%d, chars=%d)",
+                self.entity_id,
+                self.model_id,
+                duration_ms,
+                len(cleaned),
+            )
+            if self._debug_log_responses:
+                LOGGER.debug(
+                    "Radiance batch STT transcript for %s (model=%s): %r",
+                    self.entity_id,
+                    self.model_id,
+                    cleaned,
+                )
         return stt.SpeechResult(cleaned, stt.SpeechResultState.SUCCESS)

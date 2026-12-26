@@ -229,6 +229,7 @@ class MockRadianceServer:
         self.reject_system_only: bool = False
         self.auto_load_on_request: bool = False
         self.speech_ws_error: str | None = None
+        self.image_revised_prompt: str | None = None
         self.realtime_transcript: str = "turn on the kitchen lights"
         self.realtime_partials: list[tuple[str, str]] = [
             ("turn on ", "the"),
@@ -478,10 +479,13 @@ class MockRadianceServer:
             return err
         body = await request.json()
         self.image_requests.append(body)
+        item: dict[str, Any] = {"b64_json": DEFAULT_PNG_B64}
+        if self.image_revised_prompt is not None:
+            item["revised_prompt"] = self.image_revised_prompt
         return web.json_response(
             {
                 "created": 1700000000,
-                "data": [{"b64_json": DEFAULT_PNG_B64}],
+                "data": [item],
             }
         )
 
@@ -496,10 +500,13 @@ class MockRadianceServer:
             else:
                 fields[part.name] = await part.text()
         self.edit_requests.append(fields)
+        item: dict[str, Any] = {"b64_json": DEFAULT_PNG_B64}
+        if self.image_revised_prompt is not None:
+            item["revised_prompt"] = self.image_revised_prompt
         return web.json_response(
             {
                 "created": 1700000000,
-                "data": [{"b64_json": DEFAULT_PNG_B64}],
+                "data": [item],
             }
         )
 

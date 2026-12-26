@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import logging
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import stt
 from homeassistant.config_entries import ConfigSubentryData
@@ -16,6 +17,8 @@ from homeassistant.helpers import (
 )
 
 from custom_components.radiance.const import (
+    CONF_DEBUG_LOG_PROMPTS,
+    CONF_DEBUG_LOG_RESPONSES,
     CONF_LANGUAGE,
     CONF_MODEL,
     CONF_PREWARM_MODE,
@@ -1049,3 +1052,75 @@ async def test_stt_supported_languages_and_cold_non_chat_prewarm(
     warmable = entry.runtime_data.warmable_entities["stt.cold_cohere"]
     # Before coordinator refresh, coordinator still thinks cold-cohere-asr is cold
     assert await warmable.async_warm_cache(force=True) is False
+
+
+async def test_stt_debug_logging_baseline_and_opt_in_toggles(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: Any,
+) -> None:
+    """STT logs baseline counts/timing and respects debug_log_prompts / debug_log_responses."""
+    hass.states.async_set("person.alice", "home", {"friendly_name": "Alice Smith"})
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Quiet RT STT",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: "QUIET_STT_PROMPT",
+                CONF_STT_KEYWORDS: ["Sonos"],
+                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Verbose RT STT",
+            unique_id=None,
+            data={
+                CONF_MODEL: "qwen3-asr",
+                CONF_STREAMING: True,
+                CONF_STT_PROMPT: "VERBOSE_STT_PROMPT",
+                CONF_STT_KEYWORDS: ["Sonos"],
+                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_DEBUG_LOG_PROMPTS: True,
+                CONF_DEBUG_LOG_RESPONSES: True,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    async def mic_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 2000
+        yield b"\x00" * 2000
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.radiance"):
+        caplog.clear()
+        quiet = stt.async_get_speech_to_text_entity(hass, "stt.quiet_rt_stt")
+        assert quiet is not None
+        _ = [
+            item
+            async for item in quiet.internal_async_process_audio_stream_with_progress(
+                _pcm_metadata(), mic_stream()
+            )
+        ]
+        quiet_logs = caplog.text
+        assert "Radiance realtime STT request for stt.quiet_rt_stt" in quiet_logs
+        assert "keywords=2 [custom=1, preseeded=1]" in quiet_logs
+        assert "QUIET_STT_PROMPT" not in quiet_logs
+        assert "turn on the kitchen lights" not in quiet_logs
+
+        caplog.clear()
+        verbose = stt.async_get_speech_to_text_entity(hass, "stt.verbose_rt_stt")
+        assert verbose is not None
+        _ = [
+            item
+            async for item in verbose.internal_async_process_audio_stream_with_progress(
+                _pcm_metadata(), mic_stream()
+            )
+        ]
+        verb_logs = caplog.text
+        assert "VERBOSE_STT_PROMPT\nSonos\nAlice Smith" in verb_logs
+        assert "Radiance realtime STT transcript for stt.verbose_rt_stt" in verb_logs
+        assert "turn on the kitchen lights" in verb_logs

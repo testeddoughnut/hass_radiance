@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.setup import async_setup_component
 
 from custom_components.radiance.const import (
+    CONF_DEBUG_LOG_PROMPTS,
     CONF_INSTRUCTIONS,
     CONF_LANGUAGE,
     CONF_MODEL,
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from homeassistant.core import HomeAssistant
+    import pytest
 
     from .mock_radiance import MockRadianceServer
 
@@ -264,3 +267,73 @@ async def test_tts_speech_manager_create_stream_streaming_and_batch(
     )
     assert batch_bytes[:4] == b"RIFF"
     assert len(batch_bytes) > 44
+
+
+async def test_tts_debug_logging_streaming_and_batch(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TTS logs baseline metrics and opts into instructions/text via debug_log_prompts."""
+    assert await async_setup_component(hass, "http", {})
+    assert await async_setup_component(hass, TTS_DOMAIN, {TTS_DOMAIN: []})
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Verbose Stream TTS",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "narrator",
+                CONF_INSTRUCTIONS: "TTS_INSTR_SENTINEL",
+                CONF_STREAMING: True,
+                CONF_DEBUG_LOG_PROMPTS: True,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_TTS,
+            title="Quiet Batch TTS",
+            unique_id=None,
+            data={
+                CONF_MODEL: "ming3-tts",
+                CONF_VOICE: "US_Emma",
+                CONF_INSTRUCTIONS: "QUIET_INSTR_SENTINEL",
+                CONF_STREAMING: False,
+                CONF_DEBUG_LOG_PROMPTS: False,
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.radiance"):
+        caplog.clear()
+        stream = tts.async_create_stream(
+            hass, engine="tts.verbose_stream_tts", language="en-US"
+        )
+
+        async def _llm_stream() -> AsyncGenerator[str]:
+            yield "STREAM_PART_ONE "
+            yield "STREAM_PART_TWO"
+
+        stream.async_set_message_stream(_llm_stream())
+        _ = b"".join([chunk async for chunk in stream.async_stream_result()])
+        stream_logs = caplog.text
+        assert (
+            "Radiance streaming TTS request for tts.verbose_stream_tts" in stream_logs
+        )
+        assert "TTS_INSTR_SENTINEL" in stream_logs
+        assert "STREAM_PART_ONE STREAM_PART_TWO" in stream_logs
+        assert "ttfa_ms=" in stream_logs
+
+        caplog.clear()
+        batch_stream = tts.async_create_stream(
+            hass, engine="tts.quiet_batch_tts", language="en-US"
+        )
+        batch_stream.async_set_message("QUIET_TEXT_SENTINEL")
+        _ = b"".join([chunk async for chunk in batch_stream.async_stream_result()])
+        batch_logs = caplog.text
+        assert "Radiance batch TTS request for tts.quiet_batch_tts" in batch_logs
+        assert "Radiance batch TTS completed for tts.quiet_batch_tts" in batch_logs
+        assert "QUIET_INSTR_SENTINEL" not in batch_logs
+        assert "QUIET_TEXT_SENTINEL" not in batch_logs
