@@ -26,7 +26,7 @@ custom_components/radiance/
 ├── conversation.py      # Streaming ConversationEntity + follow-up toggle + satellite pre-warming
 ├── ai_task.py           # RadianceAITaskEntity (data/JSON/image/prewarm) & RadianceEvaluationEntity (/v1/systemone)
 ├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity (Jinja instructions)
-├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT (Jinja prompt, TargetSelector preseed, prewarm)
+├── stt.py               # Streaming WS (/v1/realtime), batch HTTP, & multimodal chat LLM STT (Jinja prompt, TargetSelector preseed, prewarm)
 ├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
 ├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
 ├── icons.json           # MDI icons for entities, warm_cache service, and config flow sections
@@ -138,7 +138,7 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
   - Use `translation_key` with top-level `"selector"` entries in `strings.json` / `translations/en.json` for all fixed enum dropdowns (never hardcode English labels or expose raw lowercase slugs like `"xhigh"`).
 - **Progressive disclosure & flat storage**: Keep primary fields (2–4) at the top of each form and group secondary options into collapsed `data_entry_flow.section(..., options=SectionConfig(collapsed=True))` blocks. Flatten sections back to flat `entry.data` / `subentry.data` on submit via `_flatten_section_data` and re-nest on reconfigure via `_nest_section_data` so runtime entities stay decoupled from UI layout.
 - **Conditional visibility (`FieldCondition`)**: Use `data_entry_flow.Optional(..., visible=...)` for dependent fields (`reasoning_effort`, `reasoning_max_tokens`, `stt.language`, `stt.delay`). Because HA evaluates `visible` conditions within the same nesting level only, always keep controlling and dependent fields as siblings in the same schema or section.
-- **Deduplicated LLM flows & capability-aware AI Task**: Keep shared Conversation / AI Task schema builders and cleanup helpers on `_BaseLLMSubentryFlow`. Keep AI Task as a 2-step flow (`init` model selection → `options`) so Step 2 only exposes options applicable to the selected model(s) (no image fields for text-only models, no chat/tool/reasoning/prewarm fields for image-only models, no `image_steps` for fixed-step image models).
+- **Deduplicated LLM flows & capability-aware 2-step flows**: Keep shared Conversation / AI Task / STT schema builders and cleanup helpers on `_BaseLLMSubentryFlow`. Keep both AI Task and STT as 2-step flows (`init` model selection → `options`) so Step 2 only exposes options applicable to the selected model(s) (no image fields for text-only AI Task models, no chat/tool/reasoning/prewarm fields for image-only AI Task models, no `image_steps` for fixed-step image models, and capability-based STT mode defaults + conditional sections for `realtime` / `batch` / `chat` modes).
 - **`hassfest` translation constraints**: Every key in `data_description` MUST exist in `data` at the same step or section level; never include raw URLs (`http://...`, `https://...`), HTML tags, or `[%key:...%]` references in translation strings (Markdown `**bold**` is valid); keep `strings.json` and `translations/en.json` byte-for-byte identical.
 - **Local brand icons**: Keep `custom_components/radiance/brand/` (`icon.png`, `icon@2x.png`, `dark_icon.png`, `dark_icon@2x.png`) derived from Radiance's official mark in light/dark `--primary` blue.
 
@@ -158,11 +158,11 @@ These are verified behaviors of live Radiance servers (2.12–2.13+) that must n
   - Pass `?model=<id>` on the WebSocket URL and `Authorization: Bearer <key>` header when configured.
   - Radiance's `session.config` allowlist rejects `"language"`; do NOT send `"language"` in `session.config` (only in batch `POST /v1/audio/speech`). Do NOT expose `speed` in the TTS UI (`audio_gen.cpp` rejects any `speed != 1.0` across all audio models).
   - `make_streaming_wav_header()` MUST write `0xFFFFFFFF` (unknown/streaming length) for both RIFF and `data` chunk sizes—never `0`, which breaks browser playback—and `stream_speech(..., wrap_wav=True)` must yield a valid empty WAV header if an utterance produces zero spoken segments.
-- **Realtime STT (`WS /v1/realtime`)**:
-  - Pass `?model=<id>`, wait for `session.created`, then send `session.update` with `turn_detection: None` (HA Assist VAD controls turn end).
-  - Re-align odd-length PCM chunks onto even 16-bit LE frame boundaries before `ws.send_bytes`.
-  - Radiance rejects `input_audio_buffer.commit` with less than `100 ms` of audio (`REALTIME_MIN_COMMIT_SECONDS = 0.1`); follow `commit` with `input_audio_buffer.clear` as a FIFO fence so multi-turn auto-splits drain cleanly before yielding the final transcript.
-  - Only use WS realtime for 16-bit mono WAV/PCM when streaming is enabled; fall back to batch `POST /v1/audio/transcriptions` otherwise.
+- **STT modes (`WS /v1/realtime`, `POST /v1/audio/transcriptions`, `POST /v1/chat/completions`)**:
+  - Three-way `CONF_STT_MODE` (`realtime`, `batch`, `chat`, migrating legacy `CONF_STREAMING` booleans automatically):
+    - `realtime`: Pass `?model=<id>`, wait for `session.created`, send `session.update` with `turn_detection: None` (HA Assist VAD controls turn end), re-align odd-length PCM chunks onto even 16-bit LE frame boundaries, skip commit below `100 ms` (`REALTIME_MIN_COMMIT_SECONDS = 0.1`), and follow `commit` with `input_audio_buffer.clear` as a FIFO fence. Only use WS realtime for 16-bit mono WAV/PCM; fall back to batch HTTP otherwise.
+    - `batch`: Sends buffered WAV/OGG audio to `POST /v1/audio/transcriptions`.
+    - `chat`: Sends base64 WAV/OGG audio (`input_audio`) plus a short trailing user text anchor (`"Transcribe the full audio verbatim."`) to `POST /v1/chat/completions` for audio-capable multimodal LLMs (e.g. Nemotron-3.5-Bolt-E4B, Gemma 4 E2B/E4B). Places automatic comma-separated vocabulary **ahead** of the transcription instruction, advertises broad multilingual `CHAT_SUPPORTED_LANGUAGES`, and defaults to greedy decoding (`temperature=0.0`), `thinking_mode="off"`, and `max_tokens=512` (expanding by `reasoning_max_tokens` when budgeted, or omitting `max_tokens` when thinking is enabled without a budget).
 - **Prefix-cache pre-warming (`entity.py`, `conversation.py`, `ai_task.py`, `stt.py`, `binary_sensor.py`, `client.warm_cache`)**:
   - Unified via `RadiancePrewarmEntity` across conversation, text-capable AI Task, and chat-capable STT entities (image-only AI Task and decision evaluation entities do not participate).
   - Sends `priority: -1`, `max_tokens: 1`, `temperature: 0.0`, stripping `reasoning.min_tokens` if configured. Prefers a system-only turn and automatically falls back on HTTP `400` to adding a minimal user message (for templates such as Gemma/Mistral).

@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from custom_components.radiance.client import (  # noqa: E402
     RadianceClient,
     RadianceError,
+    pcm_to_wav,
 )
 
 if TYPE_CHECKING:
@@ -179,6 +180,32 @@ async def _run(args: argparse.Namespace) -> int:
                 f"partials={partials} transcript={final_text!r}"
             )
 
+        if args.chat_stt_model:
+            if tts_wav_bytes and len(tts_wav_bytes) > 44:
+                wav_sr = struct.unpack("<I", tts_wav_bytes[24:28])[0]
+                chat_wav = pcm_to_wav(tts_wav_bytes[44:], sample_rate=wav_sr)
+            else:
+                chat_wav = pcm_to_wav(b"\x00\x00" * 8000, sample_rate=16000)
+
+            t4 = time.perf_counter()
+            chat_resp = await client.transcribe_audio_chat(
+                args.chat_stt_model,
+                chat_wav,
+                audio_format="wav",
+                system_prompt=(
+                    "Speech-to-text transcription. "
+                    "Output the complete verbatim transcript of all words spoken in the audio."
+                ),
+                temperature=0.0,
+                max_tokens=512,
+                extra_params={"enable_thinking": False, "reasoning_effort": "none"},
+            )
+            dt_chat_stt = (time.perf_counter() - t4) * 1000
+            print(
+                f"[OK] Chat STT ({args.chat_stt_model}): {dt_chat_stt:.0f} ms "
+                f"transcript={chat_resp.content.strip()!r}"
+            )
+
     return 0
 
 
@@ -192,6 +219,7 @@ def main() -> int:
     parser.add_argument("--tts-model", default=None)
     parser.add_argument("--voice", default=None)
     parser.add_argument("--stt-model", default=None)
+    parser.add_argument("--chat-stt-model", default=None)
     args = parser.parse_args()
     return asyncio.run(_run(args))
 

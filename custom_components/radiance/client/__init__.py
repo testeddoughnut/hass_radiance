@@ -1,6 +1,6 @@
 """Native async Python client for Radiance inference servers."""
 
-from .client import RadianceClient, normalize_base_url
+from .client import DEFAULT_AUDIO_CHAT_USER_PROMPT, RadianceClient, normalize_base_url
 from .exceptions import (
     RadianceAuthError,
     RadianceConnectionError,
@@ -35,6 +35,7 @@ from .models import (
 )
 
 __all__ = [
+    "DEFAULT_AUDIO_CHAT_USER_PROMPT",
     "AudioVoices",
     "ChatCompletionResponse",
     "ChatStreamChunk",

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Final
 
+from .client import DEFAULT_AUDIO_CHAT_USER_PROMPT
+
 DOMAIN: Final = "radiance"
 LOGGER: Final = logging.getLogger(__package__)
 
@@ -29,8 +31,6 @@ SECTION_MODEL_SETTINGS: Final = "model_settings"
 SECTION_REASONING_SETTINGS: Final = "reasoning_settings"
 SECTION_IMAGE_SETTINGS: Final = "image_settings"
 SECTION_SPEECH_SETTINGS: Final = "speech_settings"
-SECTION_STREAMING_SETTINGS: Final = "streaming_settings"
-SECTION_RECOGNITION_CONTEXT: Final = "recognition_context"
 SECTION_DEBUG_LOGGING: Final = "debug_logging"
 
 # Subentry types
@@ -119,16 +119,28 @@ DEFAULT_SPLIT_GRANULARITY: Final = SPLIT_GRANULARITY_CLAUSE
 DEFAULT_TTS_STREAMING: Final = True
 
 # STT options
+CONF_STT_MODE: Final = "mode"
+STT_MODE_REALTIME: Final = "realtime"
+STT_MODE_BATCH: Final = "batch"
+STT_MODE_CHAT: Final = "chat"
+DEFAULT_STT_MODE: Final = STT_MODE_REALTIME
 CONF_STT_LANGUAGE_MODE: Final = "language_mode"
 STT_LANGUAGE_MODE_AUTO: Final = "auto"
 STT_LANGUAGE_MODE_PIPELINE: Final = "pipeline"
 STT_LANGUAGE_MODE_CUSTOM: Final = "custom"
 DEFAULT_STT_LANGUAGE_MODE: Final = STT_LANGUAGE_MODE_AUTO
 CONF_STT_PROMPT: Final = "prompt"
+CONF_STT_CHAT_PROMPT: Final = "chat_prompt"
+DEFAULT_STT_CHAT_PROMPT: Final = (
+    "Speech-to-text transcription. "
+    "Output the complete verbatim transcript of all words spoken in the audio."
+)
+DEFAULT_STT_CHAT_USER_PROMPT: Final = DEFAULT_AUDIO_CHAT_USER_PROMPT
+DEFAULT_STT_CHAT_TEMPERATURE: Final = 0.0
+DEFAULT_STT_CHAT_MAX_TOKENS: Final = 512
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
 CONF_STT_PRESEED_TARGETS: Final = "preseed_targets"
-DEFAULT_STT_STREAMING: Final = True
 DEFAULT_STT_DELAY: Final = "medium"
 STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
     "minimal",

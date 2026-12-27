@@ -87,9 +87,11 @@ from .const import (
     CONF_SKIP_SSL_VALIDATION,
     CONF_SPLIT_GRANULARITY,
     CONF_STREAMING,
+    CONF_STT_CHAT_PROMPT,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
+    CONF_STT_MODE,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
@@ -112,10 +114,11 @@ from .const import (
     DEFAULT_SEND_SESSION_ID,
     DEFAULT_SKIP_SSL_VALIDATION,
     DEFAULT_SPLIT_GRANULARITY,
+    DEFAULT_STT_CHAT_PROMPT,
     DEFAULT_STT_DELAY,
     DEFAULT_STT_LANGUAGE_MODE,
+    DEFAULT_STT_MODE,
     DEFAULT_STT_NAME,
-    DEFAULT_STT_STREAMING,
     DEFAULT_TTS_NAME,
     DEFAULT_TTS_STREAMING,
     DEFAULT_URL,
@@ -131,9 +134,7 @@ from .const import (
     SECTION_IMAGE_SETTINGS,
     SECTION_MODEL_SETTINGS,
     SECTION_REASONING_SETTINGS,
-    SECTION_RECOGNITION_CONTEXT,
     SECTION_SPEECH_SETTINGS,
-    SECTION_STREAMING_SETTINGS,
     SPLIT_GRANULARITY_CLAUSE,
     SPLIT_GRANULARITY_NONE,
     SPLIT_GRANULARITY_SENTENCE,
@@ -141,6 +142,9 @@ from .const import (
     STT_LANGUAGE_MODE_AUTO,
     STT_LANGUAGE_MODE_CUSTOM,
     STT_LANGUAGE_MODE_PIPELINE,
+    STT_MODE_BATCH,
+    STT_MODE_CHAT,
+    STT_MODE_REALTIME,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
@@ -205,16 +209,17 @@ _TTS_SECTION_MAP: dict[str, tuple[str, ...]] = {
 }
 
 _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
-    SECTION_STREAMING_SETTINGS: (
-        CONF_STREAMING,
-        CONF_STT_DELAY,
-        CONF_PREWARM_MODE,
+    SECTION_MODEL_SETTINGS: (
+        CONF_TEMPERATURE,
+        CONF_TOP_P,
+        CONF_MAX_TOKENS,
     ),
-    SECTION_RECOGNITION_CONTEXT: (
-        CONF_STT_PROMPT,
-        CONF_STT_KEYWORDS,
-        CONF_STT_PRESEED_TARGETS,
+    SECTION_REASONING_SETTINGS: (
+        CONF_THINKING_MODE,
+        CONF_REASONING_EFFORT,
+        CONF_REASONING_MAX_TOKENS,
     ),
+    SECTION_ADVANCED_SETTINGS: (CONF_PREWARM_MODE,),
     SECTION_DEBUG_LOGGING: (
         CONF_DEBUG_LOG_PROMPTS,
         CONF_DEBUG_LOG_RESPONSES,
@@ -398,15 +403,31 @@ def _reasoning_effort_selector(efforts: list[str] | None = None) -> SelectSelect
     )
 
 
+def _find_model_card(
+    models: list[ModelCard],
+    selected_model: str | None,
+) -> ModelCard | None:
+    """Return the ModelCard for selected_model, falling back to base for base:lora."""
+    if not isinstance(selected_model, str) or not selected_model:
+        return None
+    card = next((c for c in models if c.id == selected_model), None)
+    if card is not None:
+        return card
+    if ":" in selected_model:
+        base = selected_model.partition(":")[0]
+        if base:
+            return next((c for c in models if c.id == base), None)
+    return None
+
+
 def _discover_reasoning_efforts(
     models: list[ModelCard],
     selected_model: str | None,
 ) -> list[str] | None:
     """Return model-reported reasoning_efforts for selected_model or known chat models."""
-    if isinstance(selected_model, str) and selected_model:
-        card = next((c for c in models if c.id == selected_model), None)
-        if card is not None and card.capabilities.reasoning_efforts:
-            return card.capabilities.reasoning_efforts
+    card = _find_model_card(models, selected_model)
+    if card is not None and card.capabilities.reasoning_efforts:
+        return card.capabilities.reasoning_efforts
 
     combined: list[str] = []
     seen: set[str] = set()
@@ -418,6 +439,47 @@ def _discover_reasoning_efforts(
                 seen.add(effort)
                 combined.append(effort)
     return combined or None
+
+
+def _stt_mode_selector() -> SelectSelector:
+    """Return the STT transcription mode selector."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                STT_MODE_REALTIME,
+                STT_MODE_BATCH,
+                STT_MODE_CHAT,
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="stt_mode",
+        )
+    )
+
+
+def _default_stt_mode(card: ModelCard | None) -> str:
+    """Return the default STT transcription mode for a model card."""
+    if card is None or not card.capabilities.is_known:
+        return DEFAULT_STT_MODE
+    caps = card.capabilities
+    if (
+        caps.audio_input
+        and caps.chat
+        and not caps.audio_transcription
+        and (
+            caps.tools
+            or caps.image_input
+            or caps.reasoning
+            or "audio_transcription" in caps.raw
+        )
+    ):
+        return STT_MODE_CHAT
+    if (
+        caps.audio_transcription
+        and "audio_realtime" in caps.raw
+        and not caps.audio_realtime
+    ):
+        return STT_MODE_BATCH
+    return STT_MODE_REALTIME
 
 
 def _split_granularity_selector() -> SelectSelector:
@@ -466,19 +528,13 @@ def _stt_language_selector(
     selected_model: str | None,
 ) -> LanguageSelector:
     """Return a LanguageSelector, narrowed to model-reported languages if known."""
-    if selected_model:
-        for card in models:
-            if (
-                card.id == selected_model
-                and card.capabilities.audio_transcription_languages
-            ):
-                return LanguageSelector(
-                    LanguageSelectorConfig(
-                        languages=sorted(
-                            card.capabilities.audio_transcription_languages
-                        )
-                    )
-                )
+    card = _find_model_card(models, selected_model)
+    if card is not None and card.capabilities.audio_transcription_languages:
+        return LanguageSelector(
+            LanguageSelectorConfig(
+                languages=sorted(card.capabilities.audio_transcription_languages)
+            )
+        )
     return LanguageSelector()
 
 
@@ -587,11 +643,17 @@ def _matches_kind(card: ModelCard, kind: str) -> bool:
     if kind == "tts":
         return caps.is_tts
     if kind == "stt":
-        return caps.audio_transcription or (
+        if caps.audio_transcription:
+            return True
+        return (
             caps.audio_input
             and not caps.image_generation
             and not caps.audio_generation
+            and not caps.embedding
+            and not caps.rerank
+            and not caps.classify
             and caps.decision is None
+            and (caps.chat or caps.grammar)
         )
     return False
 
@@ -872,7 +934,7 @@ class _BaseRadianceSubentryFlow(ConfigSubentryFlow):
 
 
 class _BaseLLMSubentryFlow(_BaseRadianceSubentryFlow):
-    """Shared LLM schema builders and cleanup for Conversation and AI Task flows."""
+    """Shared LLM schema builders and cleanup for Conversation, AI Task, and STT flows."""
 
     def _get_llm_api_options(self) -> list[SelectOptionDict]:
         """Return registered LLM APIs, tagging admin-only providers."""
@@ -935,13 +997,15 @@ class _BaseLLMSubentryFlow(_BaseRadianceSubentryFlow):
     @staticmethod
     def _build_reasoning_settings_section(
         reasoning_efforts: list[str] | None = None,
+        *,
+        default_thinking_mode: str = THINKING_MODE_DEFAULT,
     ) -> section:
         """Build the collapsed thinking and reasoning settings section."""
         return section(
             probatio.Schema(
                 {
                     probatio.Required(
-                        CONF_THINKING_MODE, default=THINKING_MODE_DEFAULT
+                        CONF_THINKING_MODE, default=default_thinking_mode
                     ): _thinking_mode_selector(),
                     data_entry_flow.Optional(
                         CONF_REASONING_EFFORT,
@@ -1565,8 +1629,15 @@ class RadianceTTSSubentryFlow(_BaseRadianceSubentryFlow):
         )
 
 
-class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
-    """Subentry flow for Radiance Speech-to-Text (ASR) models."""
+class RadianceSTTSubentryFlow(_BaseLLMSubentryFlow):
+    """Two-step subentry flow for Radiance Speech-to-Text (ASR & multimodal LLM)."""
+
+    def __init__(self) -> None:
+        """Initialize STT flow state."""
+        super().__init__()
+        self._models: list[ModelCard] = []
+        self._title: str | None = None
+        self._model: str = ""
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -1581,40 +1652,153 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Configure a Radiance STT entity."""
+        """Step 1: select the Radiance STT model."""
         if self._radiance_entry.state is not ConfigEntryState.LOADED:
             return self.async_abort(reason="entry_not_loaded")
 
-        try:
-            models = await self._async_get_models()
-        except RadianceError:
-            return self.async_abort(reason="cannot_connect")
+        if not self._models:
+            try:
+                self._models = await self._async_get_models()
+            except RadianceError:
+                return self.async_abort(reason="cannot_connect")
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            raw_model = str(user_input.get(CONF_MODEL, "")).strip()
+            if not raw_model:
+                errors[CONF_MODEL] = "model_required"
+            else:
+                self._title = user_input.get(CONF_NAME) if self._is_new else None
+                self._model = raw_model
+                return await self.async_step_options()
+
+        current = self._current_data()
+        suggested = user_input if user_input is not None else current
+        stt_opts = _model_select_options(self._models, "stt")
+
+        schema: dict[Any, Any] = {}
+        if self._is_new:
+            schema[probatio.Required(CONF_NAME, default=DEFAULT_STT_NAME)] = str
+        schema[probatio.Required(CONF_MODEL)] = SelectSelector(
+            SelectSelectorConfig(
+                options=stt_opts,
+                custom_value=True,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema(schema),
+                suggested,
+            ),
+            errors=errors,
+            last_step=False,
+        )
+
+    async def async_step_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Step 2: configure mode, prompts, vocabulary, and model-scoped settings."""
+        selected_model = self._model
+        card = _find_model_card(self._models, selected_model)
+        supports_reasoning = not (
+            card is not None
+            and card.capabilities.is_known
+            and not card.capabilities.reasoning
+        )
+
+        current = self._current_data()
+        raw_saved_mode = current.get(CONF_STT_MODE)
+        saved_mode: str | None
+        if raw_saved_mode in (STT_MODE_REALTIME, STT_MODE_BATCH, STT_MODE_CHAT):
+            saved_mode = str(raw_saved_mode)
+        elif CONF_STREAMING in current:
+            saved_mode = (
+                STT_MODE_REALTIME if current[CONF_STREAMING] else STT_MODE_BATCH
+            )
+        else:
+            saved_mode = None
+
+        if self._is_new or saved_mode is None:
+            resolved_mode = _default_stt_mode(card)
+        elif (
+            selected_model == current.get(CONF_MODEL)
+            or card is None
+            or not card.capabilities.is_known
+        ):
+            resolved_mode = saved_mode
+        else:
+            new_default = _default_stt_mode(card)
+            if (saved_mode == STT_MODE_CHAT) != (new_default == STT_MODE_CHAT) or (
+                saved_mode == STT_MODE_REALTIME and new_default == STT_MODE_BATCH
+            ):
+                resolved_mode = new_default
+            else:
+                resolved_mode = saved_mode
+
+        current[CONF_STT_MODE] = resolved_mode
 
         errors: dict[str, str] = {}
         if user_input is not None:
             data = _flatten_section_data(user_input, _STT_SECTION_MAP)
-            title = data.pop(CONF_NAME, None) if self._is_new else None
+            mode = str(data.get(CONF_STT_MODE, resolved_mode))
+            data[CONF_STT_MODE] = mode
+            data[CONF_MODEL] = selected_model
+            data.pop(CONF_STREAMING, None)
 
-            lang_mode = data.get(CONF_STT_LANGUAGE_MODE, DEFAULT_STT_LANGUAGE_MODE)
-            raw_lang = data.get(CONF_LANGUAGE)
-            clean_lang = (
-                raw_lang.strip()
-                if isinstance(raw_lang, str) and raw_lang.strip()
-                else None
-            )
-            if lang_mode == STT_LANGUAGE_MODE_CUSTOM:
-                if clean_lang is None:
-                    errors[CONF_LANGUAGE] = "language_required"
+            if mode != STT_MODE_CHAT:
+                lang_mode = data.get(CONF_STT_LANGUAGE_MODE, DEFAULT_STT_LANGUAGE_MODE)
+                raw_lang = data.get(CONF_LANGUAGE)
+                clean_lang = (
+                    raw_lang.strip()
+                    if isinstance(raw_lang, str) and raw_lang.strip()
+                    else None
+                )
+                if lang_mode == STT_LANGUAGE_MODE_CUSTOM:
+                    if clean_lang is None:
+                        errors[CONF_LANGUAGE] = "language_required"
+                    else:
+                        data[CONF_LANGUAGE] = clean_lang
                 else:
-                    data[CONF_LANGUAGE] = clean_lang
-            else:
-                data.pop(CONF_LANGUAGE, None)
+                    data.pop(CONF_LANGUAGE, None)
 
-            if (
-                isinstance(data.get(CONF_STT_PROMPT), str)
-                and not data[CONF_STT_PROMPT].strip()
-            ):
-                data.pop(CONF_STT_PROMPT, None)
+                if mode != STT_MODE_REALTIME:
+                    data.pop(CONF_STT_DELAY, None)
+
+                if (
+                    isinstance(data.get(CONF_STT_PROMPT), str)
+                    and not data[CONF_STT_PROMPT].strip()
+                ):
+                    data.pop(CONF_STT_PROMPT, None)
+
+                for chat_only in (
+                    CONF_STT_CHAT_PROMPT,
+                    CONF_TEMPERATURE,
+                    CONF_TOP_P,
+                    CONF_MAX_TOKENS,
+                    CONF_THINKING_MODE,
+                    CONF_REASONING_EFFORT,
+                    CONF_REASONING_MAX_TOKENS,
+                ):
+                    data.pop(chat_only, None)
+            else:
+                for asr_only in (
+                    CONF_STT_DELAY,
+                    CONF_STT_LANGUAGE_MODE,
+                    CONF_LANGUAGE,
+                    CONF_STT_PROMPT,
+                ):
+                    data.pop(asr_only, None)
+
+                if (
+                    isinstance(data.get(CONF_STT_CHAT_PROMPT), str)
+                    and not data[CONF_STT_CHAT_PROMPT].strip()
+                ):
+                    data.pop(CONF_STT_CHAT_PROMPT, None)
+
+                self._clean_llm_data(data)
 
             raw_keywords = data.get(CONF_STT_KEYWORDS)
             if isinstance(raw_keywords, list):
@@ -1637,9 +1821,8 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
                 data.pop(CONF_STT_PRESEED_TARGETS, None)
 
             if not errors:
-                return self._finish_subentry(title, data)
+                return self._finish_subentry(self._title, data)
 
-        current = self._current_data()
         # Migrate legacy language field without explicit language_mode
         if CONF_STT_LANGUAGE_MODE not in current:
             raw_lang = current.get(CONF_LANGUAGE)
@@ -1669,15 +1852,7 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
             else:
                 current.pop(CONF_STT_PRESEED_TARGETS, None)
 
-        stt_opts = _model_select_options(models, "stt")
-        selected_model = (
-            user_input.get(CONF_MODEL)
-            if isinstance(user_input, dict)
-            else current.get(CONF_MODEL)
-        )
-        language_selector = _stt_language_selector(
-            models, selected_model if isinstance(selected_model, str) else None
-        )
+        language_selector = _stt_language_selector(self._models, selected_model)
         # If reconfigure has a saved language outside the model's narrowed list,
         # keep it valid by widening to the unrestricted selector.
         saved_lang = current.get(CONF_LANGUAGE)
@@ -1688,80 +1863,97 @@ class RadianceSTTSubentryFlow(_BaseRadianceSubentryFlow):
         ):
             language_selector = LanguageSelector()
 
-        schema: dict[Any, Any] = {}
-        if self._is_new:
-            schema[probatio.Required(CONF_NAME, default=DEFAULT_STT_NAME)] = str
-
-        schema.update(
-            {
-                probatio.Required(CONF_MODEL): SelectSelector(
-                    SelectSelectorConfig(
-                        options=stt_opts,
-                        custom_value=True,
-                        mode=SelectSelectorMode.DROPDOWN,
+        schema: dict[Any, Any] = {
+            probatio.Required(
+                CONF_STT_MODE, default=resolved_mode
+            ): _stt_mode_selector(),
+            data_entry_flow.Optional(
+                CONF_STT_DELAY,
+                default=DEFAULT_STT_DELAY,
+                visible={"field": CONF_STT_MODE, "value": STT_MODE_REALTIME},
+            ): _stt_delay_selector(),
+            data_entry_flow.Required(
+                CONF_STT_LANGUAGE_MODE,
+                default=DEFAULT_STT_LANGUAGE_MODE,
+                visible={
+                    "field": CONF_STT_MODE,
+                    "operator": ConditionOperator.NOT_EQ,
+                    "value": STT_MODE_CHAT,
+                },
+            ): _stt_language_mode_selector(),
+            data_entry_flow.Optional(
+                CONF_LANGUAGE,
+                visible={
+                    "field": CONF_STT_LANGUAGE_MODE,
+                    "value": STT_LANGUAGE_MODE_CUSTOM,
+                },
+            ): language_selector,
+            data_entry_flow.Optional(
+                CONF_STT_PROMPT,
+                visible={
+                    "field": CONF_STT_MODE,
+                    "operator": ConditionOperator.NOT_EQ,
+                    "value": STT_MODE_CHAT,
+                },
+            ): TemplateSelector(),
+            data_entry_flow.Optional(
+                CONF_STT_CHAT_PROMPT,
+                description={
+                    "suggested_value": current.get(
+                        CONF_STT_CHAT_PROMPT, DEFAULT_STT_CHAT_PROMPT
                     )
-                ),
-                probatio.Required(
-                    CONF_STT_LANGUAGE_MODE, default=DEFAULT_STT_LANGUAGE_MODE
-                ): _stt_language_mode_selector(),
-                data_entry_flow.Optional(
-                    CONF_LANGUAGE,
-                    visible={
-                        "field": CONF_STT_LANGUAGE_MODE,
-                        "value": STT_LANGUAGE_MODE_CUSTOM,
-                    },
-                ): language_selector,
-                probatio.Required(SECTION_STREAMING_SETTINGS): section(
-                    probatio.Schema(
-                        {
-                            probatio.Required(
-                                CONF_STREAMING, default=DEFAULT_STT_STREAMING
-                            ): BooleanSelector(),
-                            data_entry_flow.Optional(
-                                CONF_STT_DELAY,
-                                default=DEFAULT_STT_DELAY,
-                                visible={"field": CONF_STREAMING, "value": True},
-                            ): _stt_delay_selector(),
-                            probatio.Required(
-                                CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
-                            ): _prewarm_mode_selector(),
-                        }
-                    ),
-                    options=SectionConfig(collapsed=True),
-                ),
-                probatio.Required(SECTION_RECOGNITION_CONTEXT): section(
-                    probatio.Schema(
-                        {
-                            probatio.Optional(CONF_STT_PROMPT): TemplateSelector(),
-                            probatio.Optional(CONF_STT_KEYWORDS): TextSelector(
-                                TextSelectorConfig(
-                                    multiple=True, type=TextSelectorType.TEXT
-                                )
-                            ),
-                            probatio.Optional(
-                                CONF_STT_PRESEED_TARGETS
-                            ): TargetSelector(),
-                        }
-                    ),
-                    options=SectionConfig(collapsed=True),
-                ),
-                probatio.Required(SECTION_DEBUG_LOGGING): _build_debug_logging_section(
-                    include_tools=False,
-                    include_responses=True,
-                ),
-            }
+                },
+                visible={"field": CONF_STT_MODE, "value": STT_MODE_CHAT},
+            ): TemplateSelector(),
+            probatio.Optional(CONF_STT_KEYWORDS): TextSelector(
+                TextSelectorConfig(multiple=True, type=TextSelectorType.TEXT)
+            ),
+            probatio.Optional(CONF_STT_PRESEED_TARGETS): TargetSelector(),
+            data_entry_flow.Required(
+                SECTION_MODEL_SETTINGS,
+                visible={"field": CONF_STT_MODE, "value": STT_MODE_CHAT},
+            ): self._build_model_settings_section(include_max_history=False),
+        }
+
+        if supports_reasoning:
+            efforts = card.capabilities.reasoning_efforts if card else None
+            schema[
+                data_entry_flow.Required(
+                    SECTION_REASONING_SETTINGS,
+                    visible={"field": CONF_STT_MODE, "value": STT_MODE_CHAT},
+                )
+            ] = self._build_reasoning_settings_section(
+                reasoning_efforts=efforts,
+                default_thinking_mode=THINKING_MODE_OFF,
+            )
+
+        schema[probatio.Required(SECTION_ADVANCED_SETTINGS)] = section(
+            probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_PREWARM_MODE, default=DEFAULT_PREWARM_MODE
+                    ): _prewarm_mode_selector(),
+                }
+            ),
+            options=SectionConfig(collapsed=True),
+        )
+        schema[probatio.Required(SECTION_DEBUG_LOGGING)] = _build_debug_logging_section(
+            include_tools=False,
+            include_responses=True,
         )
 
+        nested_current = _nest_section_data(current, _STT_SECTION_MAP)
         suggested = (
-            user_input
+            {**nested_current, **user_input}
             if user_input is not None
-            else _nest_section_data(current, _STT_SECTION_MAP)
+            else nested_current
         )
         return self.async_show_form(
-            step_id="init",
+            step_id="options",
             data_schema=self.add_suggested_values_to_schema(
                 probatio.Schema(schema),
                 suggested,
             ),
             errors=errors,
+            last_step=True,
         )

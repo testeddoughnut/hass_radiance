@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import string
 from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
@@ -27,7 +28,7 @@ from homeassistant.helpers.selector import (
 )
 
 from custom_components.radiance.client import ModelCard
-from custom_components.radiance.config_flow import _model_select_options
+from custom_components.radiance.config_flow import _matches_kind, _model_select_options
 from custom_components.radiance.const import (
     CONF_API_KEY,
     CONF_CHAT_MODEL,
@@ -43,6 +44,7 @@ from custom_components.radiance.const import (
     CONF_IMAGE_STEPS,
     CONF_INSTRUCTIONS,
     CONF_LANGUAGE,
+    CONF_MAX_TOKENS,
     CONF_MODEL,
     CONF_PARALLEL_TOOL_CALLS,
     CONF_PREWARM_MODE,
@@ -52,28 +54,34 @@ from custom_components.radiance.const import (
     CONF_SKIP_SSL_VALIDATION,
     CONF_SPLIT_GRANULARITY,
     CONF_STREAMING,
+    CONF_STT_CHAT_PROMPT,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
+    CONF_STT_MODE,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
+    CONF_TEMPERATURE,
     CONF_THINKING_MODE,
     CONF_URL,
     CONF_VOICE,
+    DEFAULT_STT_CHAT_PROMPT,
     DOMAIN,
     PREWARM_MODE_OFF,
     PREWARM_MODE_WHEN_LOADED,
+    REASONING_EFFORT_OPTIONS,
     SECTION_ADVANCED_SETTINGS,
     SECTION_DEBUG_LOGGING,
     SECTION_IMAGE_SETTINGS,
     SECTION_MODEL_SETTINGS,
     SECTION_REASONING_SETTINGS,
-    SECTION_RECOGNITION_CONTEXT,
     SECTION_SPEECH_SETTINGS,
-    SECTION_STREAMING_SETTINGS,
     SPLIT_GRANULARITY_CLAUSE,
     STT_LANGUAGE_MODE_AUTO,
     STT_LANGUAGE_MODE_CUSTOM,
+    STT_MODE_BATCH,
+    STT_MODE_CHAT,
+    STT_MODE_REALTIME,
     SUBENTRY_AI_TASK_DATA,
     SUBENTRY_AI_TASK_EVALUATE,
     SUBENTRY_CONVERSATION,
@@ -146,6 +154,29 @@ def test_strings_and_translations_in_sync_and_valid() -> None:
                     assert key in sec_data, (
                         f"section {sec_name!r} data_description key {key!r} missing from data"
                     )
+
+    def _check_placeholders(obj: Any, path: str = "") -> None:
+        if isinstance(obj, str):
+            assert "{{" not in obj, (
+                f"Double braces forbidden in translation {path}: {obj!r}"
+            )
+            assert "}}" not in obj, (
+                f"Double braces forbidden in translation {path}: {obj!r}"
+            )
+            for _, field_name, format_spec, conversion in string.Formatter().parse(obj):
+                if field_name is not None:
+                    assert field_name.isidentifier(), (
+                        f"Invalid placeholder {field_name!r} in {path}: {obj!r}"
+                    )
+                    assert not format_spec, f"Format spec forbidden in {path}: {obj!r}"
+                    assert conversion is None, (
+                        f"Conversion forbidden in {path}: {obj!r}"
+                    )
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                _check_placeholders(v, f"{path}.{k}" if path else str(k))
+
+    _check_placeholders(parsed)
 
     _check_step_container(parsed["config"])
     for sub in parsed["config_subentries"].values():
@@ -457,7 +488,7 @@ async def test_subentry_flows_all_five_types(
     assert tts_res["data"][CONF_STREAMING] is True
     await hass.async_block_till_done()
 
-    # STT subentry (LanguageSelector, TemplateSelector, TargetSelector preseed)
+    # STT subentry (2-step: init -> options; LanguageSelector, TemplateSelector, TargetSelector)
     floor_up = fr.async_get(hass).async_create("Upstairs")
     area_kitchen = ar.async_get(hass).async_create("Kitchen")
     ent_reg = er.async_get(hass)
@@ -473,68 +504,76 @@ async def test_subentry_flows_all_five_types(
         context={"source": config_entries.SOURCE_USER},
     )
     assert stt_flow["type"] is FlowResultType.FORM
-    stt_fields = _schema_fields(stt_flow["data_schema"])
+    assert stt_flow["step_id"] == "init"
+
+    # Reject blank/whitespace custom model selection on Step 1
+    stt_blank = await hass.config_entries.subentries.async_configure(
+        stt_flow["flow_id"],
+        {CONF_NAME: "Qwen ASR", CONF_MODEL: "   "},
+    )
+    assert stt_blank["type"] is FlowResultType.FORM
+    assert stt_blank["step_id"] == "init"
+    assert stt_blank["errors"][CONF_MODEL] == "model_required"
+
+    stt_opts = await hass.config_entries.subentries.async_configure(
+        stt_flow["flow_id"],
+        {CONF_NAME: "Qwen ASR", CONF_MODEL: "qwen3-asr"},
+    )
+    assert stt_opts["type"] is FlowResultType.FORM
+    assert stt_opts["step_id"] == "options"
+    stt_fields = _schema_fields(stt_opts["data_schema"])
+    assert isinstance(stt_fields[CONF_STT_MODE], SelectSelector)
     assert isinstance(stt_fields[CONF_STT_LANGUAGE_MODE], SelectSelector)
     assert isinstance(stt_fields[CONF_LANGUAGE], LanguageSelector)
-    ctx_sec = stt_fields[SECTION_RECOGNITION_CONTEXT]
-    ctx_fields = _schema_fields(ctx_sec.schema)
-    assert isinstance(ctx_fields[CONF_STT_PROMPT], TemplateSelector)
-    assert isinstance(ctx_fields[CONF_STT_KEYWORDS], TextSelector)
-    assert ctx_fields[CONF_STT_KEYWORDS].config["multiple"] is True
-    assert isinstance(ctx_fields[CONF_STT_PRESEED_TARGETS], TargetSelector)
+    assert isinstance(stt_fields[CONF_STT_PROMPT], TemplateSelector)
+    assert isinstance(stt_fields[CONF_STT_CHAT_PROMPT], TemplateSelector)
+    assert isinstance(stt_fields[CONF_STT_KEYWORDS], TextSelector)
+    assert stt_fields[CONF_STT_KEYWORDS].config["multiple"] is True
+    assert isinstance(stt_fields[CONF_STT_PRESEED_TARGETS], TargetSelector)
 
     # New STT subentry defaults preseed_targets to person entities only
-    ctx_suggested = {
+    stt_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
-        for k in ctx_sec.schema.schema
+        for k in stt_opts["data_schema"].schema
     }
-    assert ctx_suggested[CONF_STT_PRESEED_TARGETS] == {
+    assert stt_suggested[CONF_STT_PRESEED_TARGETS] == {
         "suggested_value": {TargetKey.ENTITY_ID: ["person.kathryn"]}
     }
 
     # Selecting custom language mode without a language shows validation error
     stt_err = await hass.config_entries.subentries.async_configure(
-        stt_flow["flow_id"],
+        stt_opts["flow_id"],
         {
-            CONF_NAME: "Qwen ASR",
-            CONF_MODEL: "qwen3-asr",
+            CONF_STT_MODE: STT_MODE_REALTIME,
+            CONF_STT_DELAY: "low",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
-            SECTION_STREAMING_SETTINGS: {
-                CONF_STREAMING: True,
-                CONF_STT_DELAY: "low",
-                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
-            },
-            SECTION_RECOGNITION_CONTEXT: {},
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED},
             SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_err["type"] is FlowResultType.FORM
+    assert stt_err["step_id"] == "options"
     assert stt_err["errors"][CONF_LANGUAGE] == "language_required"
 
     stt_res = await hass.config_entries.subentries.async_configure(
-        stt_flow["flow_id"],
+        stt_opts["flow_id"],
         {
-            CONF_NAME: "Qwen ASR",
-            CONF_MODEL: "qwen3-asr",
+            CONF_STT_MODE: STT_MODE_REALTIME,
+            CONF_STT_DELAY: "low",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
-            SECTION_STREAMING_SETTINGS: {
-                CONF_STREAMING: True,
-                CONF_STT_DELAY: "low",
-                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            CONF_STT_PROMPT: "Smart home",
+            CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
+            CONF_STT_PRESEED_TARGETS: {
+                TargetKey.FLOOR_ID: [floor_up.floor_id],
+                TargetKey.AREA_ID: [area_kitchen.id],
+                TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
             },
-            SECTION_RECOGNITION_CONTEXT: {
-                CONF_STT_PROMPT: "Smart home",
-                CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
-                CONF_STT_PRESEED_TARGETS: {
-                    TargetKey.FLOOR_ID: [floor_up.floor_id],
-                    TargetKey.AREA_ID: [area_kitchen.id],
-                    TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
-                },
-            },
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED},
             SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
+    assert stt_res["data"][CONF_STT_MODE] == STT_MODE_REALTIME
     assert stt_res["data"][CONF_STT_LANGUAGE_MODE] == STT_LANGUAGE_MODE_AUTO
     assert CONF_LANGUAGE not in stt_res["data"]
     assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom"]
@@ -756,31 +795,35 @@ async def test_field_visibility_strips_hidden_dependent_fields(
     assert CONF_REASONING_MAX_TOKENS not in conv_res["data"]
     await hass.async_block_till_done()
 
-    # STT streaming disabled -> strips stt.delay; auto language_mode -> strips language
+    # STT batch mode -> strips delay, chat_prompt, and LLM sections; auto language -> strips language
     stt_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={"source": config_entries.SOURCE_USER},
     )
-    stt_res = await hass.config_entries.subentries.async_configure(
+    stt_opts = await hass.config_entries.subentries.async_configure(
         stt_flow["flow_id"],
+        {CONF_NAME: "Batch STT", CONF_MODEL: "qwen3-asr"},
+    )
+    stt_res = await hass.config_entries.subentries.async_configure(
+        stt_opts["flow_id"],
         {
-            CONF_NAME: "Batch STT",
-            CONF_MODEL: "qwen3-asr",
+            CONF_STT_MODE: STT_MODE_BATCH,
+            CONF_STT_DELAY: "xhigh",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
             CONF_LANGUAGE: "en",
-            SECTION_STREAMING_SETTINGS: {
-                CONF_STREAMING: False,
-                CONF_STT_DELAY: "xhigh",
-                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
-            },
-            SECTION_RECOGNITION_CONTEXT: {},
+            CONF_STT_CHAT_PROMPT: "Should be stripped",
+            SECTION_MODEL_SETTINGS: {CONF_TEMPERATURE: 0.4},
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_OFF},
             SECTION_DEBUG_LOGGING: {},
         },
     )
     assert stt_res["type"] is FlowResultType.CREATE_ENTRY
-    assert stt_res["data"][CONF_STREAMING] is False
+    assert stt_res["data"][CONF_STT_MODE] == STT_MODE_BATCH
+    assert CONF_STREAMING not in stt_res["data"]
     assert CONF_STT_DELAY not in stt_res["data"]
     assert CONF_LANGUAGE not in stt_res["data"]
+    assert CONF_STT_CHAT_PROMPT not in stt_res["data"]
+    assert CONF_TEMPERATURE not in stt_res["data"]
 
 
 async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
@@ -814,14 +857,22 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     )
     subentry_id = next(iter(entry.subentries))
 
-    reconf = await hass.config_entries.subentries.async_init(
+    reconf_init = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={
             "source": config_entries.SOURCE_RECONFIGURE,
             "subentry_id": subentry_id,
         },
     )
+    assert reconf_init["type"] is FlowResultType.FORM
+    assert reconf_init["step_id"] == "init"
+
+    reconf = await hass.config_entries.subentries.async_configure(
+        reconf_init["flow_id"],
+        {CONF_MODEL: "qwen3-asr"},
+    )
     assert reconf["type"] is FlowResultType.FORM
+    assert reconf["step_id"] == "options"
 
     lang_mode_key = next(
         k
@@ -837,12 +888,11 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     assert lang_key.description == {"suggested_value": "en"}
 
     # Stale floor/person IDs were pruned from TargetSelector suggested_value
-    ctx_sec = _schema_fields(reconf["data_schema"])[SECTION_RECOGNITION_CONTEXT]
-    ctx_suggested = {
+    opt_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
-        for k in ctx_sec.schema.schema
+        for k in reconf["data_schema"].schema
     }
-    assert ctx_suggested[CONF_STT_PRESEED_TARGETS] == {
+    assert opt_suggested[CONF_STT_PRESEED_TARGETS] == {
         "suggested_value": {
             TargetKey.FLOOR_ID: [floor_main.floor_id],
             TargetKey.AREA_ID: [area_office.id],
@@ -854,17 +904,12 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     cleared = await hass.config_entries.subentries.async_configure(
         reconf["flow_id"],
         {
-            CONF_MODEL: "qwen3-asr",
+            CONF_STT_MODE: STT_MODE_REALTIME,
+            CONF_STT_DELAY: "low",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
             CONF_LANGUAGE: "en",
-            SECTION_STREAMING_SETTINGS: {
-                CONF_STREAMING: True,
-                CONF_STT_DELAY: "low",
-                CONF_PREWARM_MODE: PREWARM_MODE_OFF,
-            },
-            SECTION_RECOGNITION_CONTEXT: {
-                CONF_STT_PRESEED_TARGETS: {},
-            },
+            CONF_STT_PRESEED_TARGETS: {},
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_OFF},
             SECTION_DEBUG_LOGGING: {},
         },
     )
@@ -875,20 +920,23 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     assert CONF_STT_PRESEED_TARGETS not in updated_data
 
     # Reopening reconfigure after clearing stays empty (does not re-add persons)
-    reconf_empty = await hass.config_entries.subentries.async_init(
+    reconf_empty_init = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={
             "source": config_entries.SOURCE_RECONFIGURE,
             "subentry_id": subentry_id,
         },
     )
+    reconf_empty = await hass.config_entries.subentries.async_configure(
+        reconf_empty_init["flow_id"],
+        {CONF_MODEL: "qwen3-asr"},
+    )
     assert reconf_empty["type"] is FlowResultType.FORM
-    ctx_sec_2 = _schema_fields(reconf_empty["data_schema"])[SECTION_RECOGNITION_CONTEXT]
-    ctx_suggested_2 = {
+    opt_suggested_2 = {
         getattr(k, "schema", k): getattr(k, "description", None)
-        for k in ctx_sec_2.schema.schema
+        for k in reconf_empty["data_schema"].schema
     }
-    assert ctx_suggested_2[CONF_STT_PRESEED_TARGETS] is None
+    assert opt_suggested_2[CONF_STT_PRESEED_TARGETS] is None
 
 
 async def test_subentry_debug_logging_sections_and_reconfigure(
@@ -965,16 +1013,383 @@ async def test_subentry_debug_logging_sections_and_reconfigure(
     assert tts_dbg.options["collapsed"] is True
     assert set(_schema_fields(tts_dbg.schema)) == {CONF_DEBUG_LOG_PROMPTS}
 
-    # STT & Evaluation: prompts + responses (no tools toggle)
-    for sub_type in (SUBENTRY_STT, SUBENTRY_AI_TASK_EVALUATE):
-        flow = await hass.config_entries.subentries.async_init(
-            (entry.entry_id, sub_type),
-            context={"source": config_entries.SOURCE_USER},
-        )
-        dbg_sec = _schema_fields(flow["data_schema"])[SECTION_DEBUG_LOGGING]
-        assert isinstance(dbg_sec, section)
-        assert dbg_sec.options["collapsed"] is True
-        assert set(_schema_fields(dbg_sec.schema)) == {
-            CONF_DEBUG_LOG_PROMPTS,
-            CONF_DEBUG_LOG_RESPONSES,
+    # Evaluation: prompts + responses on step 1
+    eval_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_AI_TASK_EVALUATE),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    eval_dbg = _schema_fields(eval_flow["data_schema"])[SECTION_DEBUG_LOGGING]
+    assert isinstance(eval_dbg, section)
+    assert eval_dbg.options["collapsed"] is True
+    assert set(_schema_fields(eval_dbg.schema)) == {
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_RESPONSES,
+    }
+
+    # STT: prompts + responses on step 2 (options)
+    stt_init = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    stt_opts = await hass.config_entries.subentries.async_configure(
+        stt_init["flow_id"],
+        {CONF_NAME: "Debug STT", CONF_MODEL: "qwen3-asr"},
+    )
+    stt_dbg = _schema_fields(stt_opts["data_schema"])[SECTION_DEBUG_LOGGING]
+    assert isinstance(stt_dbg, section)
+    assert stt_dbg.options["collapsed"] is True
+    assert set(_schema_fields(stt_dbg.schema)) == {
+        CONF_DEBUG_LOG_PROMPTS,
+        CONF_DEBUG_LOG_RESPONSES,
+    }
+
+
+def test_stt_matches_kind_excludes_embeddings_and_forced_aligners() -> None:
+    """STT model filtering excludes embedding/aligner cards and keeps ASR + audio LLMs."""
+    embedding_gemma = ModelCard.from_dict(
+        {
+            "id": "embeddinggemma-2",
+            "capabilities": {"audio": True, "embedding": True, "chat": False},
         }
+    )
+    forced_aligner = ModelCard.from_dict(
+        {
+            "id": "qwen3-forcedaligner",
+            "capabilities": {"audio": True, "chat": False, "grammar": False},
+        }
+    )
+    cohere_asr = ModelCard.from_dict(
+        {
+            "id": "cohere-transcribe-2",
+            "capabilities": {"audio": True, "chat": False, "grammar": True},
+        }
+    )
+    qwen_asr = ModelCard.from_dict(
+        {
+            "id": "qwen3-asr",
+            "capabilities": {"audio": True, "chat": True},
+        }
+    )
+    multimodal_llm = ModelCard.from_dict(
+        {
+            "id": "nemotron-3.5-bolt-e4b",
+            "capabilities": {
+                "audio": True,
+                "chat": True,
+                "tools": True,
+                "reasoning": True,
+                "image": True,
+            },
+        }
+    )
+
+    assert _matches_kind(embedding_gemma, "stt") is False
+    assert _matches_kind(forced_aligner, "stt") is False
+    assert _matches_kind(cohere_asr, "stt") is True
+    assert _matches_kind(qwen_asr, "stt") is True
+    assert _matches_kind(multimodal_llm, "stt") is True
+
+
+async def test_stt_two_step_multimodal_defaults_reasoning_and_mode_stripping(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """STT Step 2 auto-defaults chat mode, scopes reasoning, and strips hidden sections."""
+    mock_radiance.models.extend(
+        [
+            {
+                "id": "nemotron-3.5-bolt-e4b",
+                "object": "model",
+                "owned_by": "radiance",
+                "state": "resident",
+                "capabilities": {
+                    "chat": True,
+                    "tools": True,
+                    "reasoning": True,
+                    "reasoning_efforts": None,
+                    "audio": True,
+                    "image": True,
+                },
+            },
+            {
+                "id": "gemma-4-e4b",
+                "object": "model",
+                "owned_by": "radiance",
+                "state": "resident",
+                "capabilities": {
+                    "chat": True,
+                    "tools": True,
+                    "reasoning": True,
+                    "reasoning_efforts": ["none", "minimal", "low", "high"],
+                    "audio": True,
+                    "image": True,
+                },
+            },
+        ]
+    )
+    entry = await setup_radiance_entry(hass, mock_radiance)
+
+    # 1. Multimodal LLM (including base:lora) defaults to chat mode and uses full
+    #    REASONING_EFFORT_OPTIONS when card.reasoning_efforts is None (like AI Task)
+    flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    opts = await hass.config_entries.subentries.async_configure(
+        flow["flow_id"],
+        {CONF_NAME: "Nemotron STT", CONF_MODEL: "nemotron-3.5-bolt-e4b:home-lora"},
+    )
+    assert opts["step_id"] == "options"
+    opt_keys = {getattr(k, "schema", k): k for k in opts["data_schema"].schema}
+    assert opt_keys[CONF_STT_MODE].description == {"suggested_value": STT_MODE_CHAT}
+    assert opt_keys[CONF_STT_CHAT_PROMPT].description == {
+        "suggested_value": DEFAULT_STT_CHAT_PROMPT
+    }
+    fields = _schema_fields(opts["data_schema"])
+    assert SECTION_MODEL_SETTINGS in fields
+    assert SECTION_REASONING_SETTINGS in fields
+    reason_fields = _schema_fields(fields[SECTION_REASONING_SETTINGS].schema)
+    assert reason_fields[CONF_REASONING_EFFORT].config["options"] == list(
+        REASONING_EFFORT_OPTIONS
+    )
+    reason_keys = {
+        getattr(k, "schema", k): k
+        for k in fields[SECTION_REASONING_SETTINGS].schema.schema
+    }
+    assert reason_keys[CONF_THINKING_MODE].default() == THINKING_MODE_OFF
+
+    # Submitting chat mode with blank chat_prompt strips whitespace & hides ASR fields
+    created = await hass.config_entries.subentries.async_configure(
+        opts["flow_id"],
+        {
+            CONF_STT_MODE: STT_MODE_CHAT,
+            CONF_STT_DELAY: "high",
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
+            CONF_LANGUAGE: "en",
+            CONF_STT_PROMPT: "ignored asr prompt",
+            CONF_STT_CHAT_PROMPT: "   ",
+            CONF_STT_KEYWORDS: ["Sonos"],
+            SECTION_MODEL_SETTINGS: {CONF_TEMPERATURE: 0.1, CONF_MAX_TOKENS: 256},
+            SECTION_REASONING_SETTINGS: {CONF_THINKING_MODE: THINKING_MODE_OFF},
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED},
+            SECTION_DEBUG_LOGGING: {},
+        },
+    )
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["data"][CONF_MODEL] == "nemotron-3.5-bolt-e4b:home-lora"
+    assert created["data"][CONF_STT_MODE] == STT_MODE_CHAT
+    assert CONF_STT_CHAT_PROMPT not in created["data"]
+    assert CONF_STT_PROMPT not in created["data"]
+    assert CONF_STT_DELAY not in created["data"]
+    assert CONF_STT_LANGUAGE_MODE not in created["data"]
+    assert CONF_LANGUAGE not in created["data"]
+    assert created["data"][CONF_TEMPERATURE] == 0.1
+    assert created["data"][CONF_MAX_TOKENS] == 256
+    assert created["data"][CONF_THINKING_MODE] == THINKING_MODE_OFF
+    await hass.async_block_till_done()
+
+    # Reconfiguring a chat subentry and hitting a validation error in another mode
+    # preserves previously saved model_settings / reasoning_settings suggestions
+    chat_sub_id = next(
+        sub_id
+        for sub_id, sub in entry.subentries.items()
+        if sub.title == "Nemotron STT"
+    )
+    reconf_chat = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": chat_sub_id,
+        },
+    )
+    reconf_opts = await hass.config_entries.subentries.async_configure(
+        reconf_chat["flow_id"],
+        {CONF_MODEL: "nemotron-3.5-bolt-e4b:home-lora"},
+    )
+    reconf_err = await hass.config_entries.subentries.async_configure(
+        reconf_opts["flow_id"],
+        {
+            CONF_STT_MODE: STT_MODE_BATCH,
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED},
+            SECTION_DEBUG_LOGGING: {},
+        },
+    )
+    assert reconf_err["type"] is FlowResultType.FORM
+    assert reconf_err["errors"][CONF_LANGUAGE] == "language_required"
+    err_model_sec = _schema_fields(reconf_err["data_schema"])[SECTION_MODEL_SETTINGS]
+    err_model_suggested = {
+        getattr(k, "schema", k): getattr(k, "description", None)
+        for k in err_model_sec.schema.schema
+    }
+    assert err_model_suggested[CONF_TEMPERATURE] == {"suggested_value": 0.1}
+    assert err_model_suggested[CONF_MAX_TOKENS] == {"suggested_value": 256}
+
+    # 2. Dedicated ASR model (reasoning=False) defaults to realtime and omits reasoning_settings
+    asr_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    asr_opts = await hass.config_entries.subentries.async_configure(
+        asr_flow["flow_id"],
+        {CONF_NAME: "Qwen ASR", CONF_MODEL: "qwen3-asr"},
+    )
+    asr_keys = {getattr(k, "schema", k): k for k in asr_opts["data_schema"].schema}
+    assert asr_keys[CONF_STT_MODE].description == {"suggested_value": STT_MODE_REALTIME}
+    assert SECTION_REASONING_SETTINGS not in _schema_fields(asr_opts["data_schema"])
+
+    # 3. Model with explicit reasoning_efforts scopes dropdown to that model's list
+    gemma_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    gemma_opts = await hass.config_entries.subentries.async_configure(
+        gemma_flow["flow_id"],
+        {CONF_NAME: "Gemma STT", CONF_MODEL: "gemma-4-e4b"},
+    )
+    gemma_reason = _schema_fields(
+        _schema_fields(gemma_opts["data_schema"])[SECTION_REASONING_SETTINGS].schema
+    )
+    assert gemma_reason[CONF_REASONING_EFFORT].config["options"] == [
+        "none",
+        "minimal",
+        "low",
+        "high",
+    ]
+
+
+async def test_stt_reconfigure_mode_preservation_and_legacy_streaming_migration(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Reconfigure preserves mode safely and migrates legacy streaming booleans."""
+    mock_radiance.models.extend(
+        [
+            {
+                "id": "qwen3-asr-v2",
+                "object": "model",
+                "owned_by": "radiance",
+                "state": "resident",
+                "capabilities": {"chat": True, "audio": True},
+            },
+            {
+                "id": "batch-only-asr",
+                "object": "model",
+                "owned_by": "radiance",
+                "state": "resident",
+                "capabilities": {
+                    "audio": True,
+                    "audio_transcription": True,
+                    "audio_realtime": False,
+                },
+            },
+            {
+                "id": "nemotron-3.5-bolt-e4b",
+                "object": "model",
+                "owned_by": "radiance",
+                "state": "resident",
+                "capabilities": {
+                    "chat": True,
+                    "tools": True,
+                    "reasoning": True,
+                    "audio": True,
+                    "image": True,
+                },
+            },
+        ]
+    )
+    entry = await setup_radiance_entry(
+        hass,
+        mock_radiance,
+        subentries_data=[
+            config_entries.ConfigSubentryData(
+                subentry_type=SUBENTRY_STT,
+                title="Legacy Batch",
+                unique_id=None,
+                data={CONF_MODEL: "qwen3-asr", CONF_STREAMING: False},
+            ),
+            config_entries.ConfigSubentryData(
+                subentry_type=SUBENTRY_STT,
+                title="Legacy Realtime",
+                unique_id=None,
+                data={CONF_MODEL: "qwen3-asr", CONF_STREAMING: True},
+            ),
+        ],
+    )
+    by_title = {sub.title: sub.subentry_id for sub in entry.subentries.values()}
+
+    # 1. Legacy streaming=False migrates to batch; switching to another realtime-capable
+    #    ASR model preserves intentional batch choice
+    flow_1 = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": by_title["Legacy Batch"],
+        },
+    )
+    opts_1 = await hass.config_entries.subentries.async_configure(
+        flow_1["flow_id"],
+        {CONF_MODEL: "qwen3-asr-v2"},
+    )
+    keys_1 = {getattr(k, "schema", k): k for k in opts_1["data_schema"].schema}
+    assert keys_1[CONF_STT_MODE].description == {"suggested_value": STT_MODE_BATCH}
+
+    # 2. Switching to a cold/unknown model preserves saved mode (batch)
+    flow_cold = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": by_title["Legacy Batch"],
+        },
+    )
+    opts_cold = await hass.config_entries.subentries.async_configure(
+        flow_cold["flow_id"],
+        {CONF_MODEL: "cold-chat-model"},
+    )
+    keys_cold = {getattr(k, "schema", k): k for k in opts_cold["data_schema"].schema}
+    assert keys_cold[CONF_STT_MODE].description == {"suggested_value": STT_MODE_BATCH}
+
+    # 3. Switching from ASR -> multimodal LLM auto-flips mode to chat (suggested_value updated)
+    flow_flip = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": by_title["Legacy Realtime"],
+        },
+    )
+    opts_flip = await hass.config_entries.subentries.async_configure(
+        flow_flip["flow_id"],
+        {CONF_MODEL: "nemotron-3.5-bolt-e4b"},
+    )
+    keys_flip = {getattr(k, "schema", k): k for k in opts_flip["data_schema"].schema}
+    assert keys_flip[CONF_STT_MODE].description == {"suggested_value": STT_MODE_CHAT}
+
+    # 4. Switching from realtime ASR -> batch-only ASR auto-flips mode to batch
+    flow_bo = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_STT),
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": by_title["Legacy Realtime"],
+        },
+    )
+    opts_bo = await hass.config_entries.subentries.async_configure(
+        flow_bo["flow_id"],
+        {CONF_MODEL: "batch-only-asr"},
+    )
+    keys_bo = {getattr(k, "schema", k): k for k in opts_bo["data_schema"].schema}
+    assert keys_bo[CONF_STT_MODE].description == {"suggested_value": STT_MODE_BATCH}
+
+    # Saving removes legacy CONF_STREAMING and writes CONF_STT_MODE
+    saved = await hass.config_entries.subentries.async_configure(
+        opts_bo["flow_id"],
+        {
+            CONF_STT_MODE: STT_MODE_BATCH,
+            CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
+            SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_OFF},
+            SECTION_DEBUG_LOGGING: {},
+        },
+    )
+    assert saved["type"] is FlowResultType.ABORT
+    assert saved["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    migrated = entry.subentries[by_title["Legacy Realtime"]].data
+    assert migrated[CONF_STT_MODE] == STT_MODE_BATCH
+    assert CONF_STREAMING not in migrated

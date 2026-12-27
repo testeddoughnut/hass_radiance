@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import struct
 from typing import TYPE_CHECKING
@@ -11,8 +12,10 @@ import aiohttp
 import pytest
 
 from custom_components.radiance.client import (
+    DEFAULT_AUDIO_CHAT_USER_PROMPT,
     RadianceAuthError,
     RadianceClient,
+    RadianceError,
     RadianceModelLoadError,
     RadianceWebSocketError,
 )
@@ -404,3 +407,90 @@ async def test_ws_sender_exceptions_abort_without_hanging(
 
     with pytest.raises(RuntimeError, match="microphone disconnected"):
         await asyncio.wait_for(_run_stt(), timeout=2.0)
+
+
+async def test_transcribe_audio_chat_payload_and_validation(
+    client: RadianceClient, mock_server: MockRadianceServer
+) -> None:
+    """transcribe_audio_chat encodes input_audio + user anchor and propagates errors."""
+    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt "
+    mock_server.chat_completion_text = "Turn on the kitchen lights."
+    resp = await client.transcribe_audio_chat(
+        "nemotron-3.5-bolt-e4b",
+        wav_bytes,
+        audio_format="wav",
+        system_prompt="Transcribe verbatim.",
+        temperature=0.0,
+        top_p=0.95,
+        max_tokens=512,
+        extra_params={"enable_thinking": False, "reasoning_effort": "none"},
+    )
+    assert resp.content == "Turn on the kitchen lights."
+
+    body, _ = mock_server.chat_requests[-1]
+    assert body["model"] == "nemotron-3.5-bolt-e4b"
+    assert body["stream"] is False
+    assert body["temperature"] == 0.0
+    assert body["top_p"] == 0.95
+    assert body["max_tokens"] == 512
+    assert body["enable_thinking"] is False
+    assert body["reasoning_effort"] == "none"
+    assert body["messages"][0] == {"role": "system", "content": "Transcribe verbatim."}
+    user_parts = body["messages"][1]["content"]
+    assert user_parts[0] == {
+        "type": "input_audio",
+        "input_audio": {
+            "data": base64.b64encode(wav_bytes).decode("ascii"),
+            "format": "wav",
+        },
+    }
+    assert user_parts[1] == {"type": "text", "text": DEFAULT_AUDIO_CHAT_USER_PROMPT}
+
+    # Empty system_prompt omits the system message; OGG format is forwarded
+    mock_server.chat_completion_text = None
+    ogg_bytes = b"OggS\x00\x02"
+    resp_ogg = await client.transcribe_audio_chat(
+        "gemma-4-e4b",
+        ogg_bytes,
+        audio_format="ogg",
+        system_prompt="   ",
+        user_prompt=None,
+    )
+    assert resp_ogg.content == mock_server.realtime_transcript
+    ogg_body, _ = mock_server.chat_requests[-1]
+    assert len(ogg_body["messages"]) == 1
+    assert ogg_body["messages"][0]["role"] == "user"
+    assert len(ogg_body["messages"][0]["content"]) == 1
+    assert ogg_body["messages"][0]["content"][0]["input_audio"]["format"] == "ogg"
+
+    # Invalid audio format is rejected with HTTP 400
+    with pytest.raises(RadianceError) as fmt_err:
+        await client.transcribe_audio_chat(
+            "gemma-4-e4b",
+            wav_bytes,
+            audio_format="invalid_fmt",
+        )
+    assert fmt_err.value.status == 400
+
+    # Invalid base64 is rejected with HTTP 400
+    with pytest.raises(RadianceError) as b64_err:
+        await client.chat_completion(
+            {
+                "model": "gemma-4-e4b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": "!!!not-base64!!!",
+                                    "format": "wav",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    assert b64_err.value.status == 400

@@ -1,8 +1,11 @@
-"""Tests for Radiance STT platform (WS realtime streaming and HTTP batch)."""
+"""Tests for Radiance STT platform (WS realtime, HTTP batch, and multimodal LLM)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+import sys
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import stt
@@ -20,20 +23,39 @@ from custom_components.radiance.const import (
     CONF_DEBUG_LOG_PROMPTS,
     CONF_DEBUG_LOG_RESPONSES,
     CONF_LANGUAGE,
+    CONF_MAX_TOKENS,
     CONF_MODEL,
     CONF_PREWARM_MODE,
+    CONF_REASONING_EFFORT,
+    CONF_REASONING_MAX_TOKENS,
     CONF_STREAMING,
+    CONF_STT_CHAT_PROMPT,
     CONF_STT_DELAY,
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
+    CONF_STT_MODE,
     CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
+    CONF_TEMPERATURE,
+    CONF_THINKING_MODE,
+    CONF_TOP_P,
+    DEFAULT_STT_CHAT_MAX_TOKENS,
+    DEFAULT_STT_CHAT_PROMPT,
+    DEFAULT_STT_CHAT_USER_PROMPT,
     DOMAIN,
     PREWARM_MODE_WHEN_LOADED,
     SERVICE_WARM_CACHE,
     STT_LANGUAGE_MODE_CUSTOM,
     STT_LANGUAGE_MODE_PIPELINE,
+    STT_MODE_CHAT,
     SUBENTRY_STT,
+    THINKING_MODE_DEFAULT,
+    THINKING_MODE_EFFORT,
+)
+from custom_components.radiance.entity import _sanitize_messages_for_log
+from custom_components.radiance.stt import (
+    CHAT_SUPPORTED_LANGUAGES,
+    SUPPORTED_LANGUAGES,
 )
 
 from .conftest import setup_radiance_entry
@@ -899,3 +921,459 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
         assert "VERBOSE_STT_PROMPT\nSonos\nAlice Smith" in verb_logs
         assert "Radiance realtime STT transcript for stt.verbose_rt_stt" in verb_logs
         assert "turn on the kitchen lights" in verb_logs
+
+
+def _add_multimodal_audio_model(
+    mock_radiance: MockRadianceServer,
+    model_id: str = "nemotron-3.5-bolt-e4b",
+) -> None:
+    mock_radiance.models.append(
+        {
+            "id": model_id,
+            "object": "model",
+            "owned_by": "radiance",
+            "state": "resident",
+            "capabilities": {
+                "chat": True,
+                "tools": True,
+                "reasoning": True,
+                "audio": True,
+                "image": True,
+            },
+        }
+    )
+    mock_radiance.fleet["models"].append(
+        {
+            "id": model_id,
+            "state": "resident",
+            "tp": 1,
+            "cards": [0],
+            "pinned": False,
+            "in_flight": 0,
+            "waiting": 0,
+            "loads": 1,
+            "restores": 0,
+        }
+    )
+
+
+async def test_stt_chat_mode_transcription_prompts_ogg_and_errors(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Chat STT sends vocab-before-instruction, user text anchor, WAV/OGG, and handles templates."""
+    _add_multimodal_audio_model(mock_radiance)
+    hass.states.async_set("person.bob", "home", {"friendly_name": "Bob Jr."})
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Default",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_KEYWORDS: ["Sonos"],
+                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.bob"]},
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Custom No Kw",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: "Transcribe {{ language }} audio accurately.",
+                CONF_STT_KEYWORDS: ["Sonos"],
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Custom With Kw",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: (
+                    "{% set ns = namespace(items=[]) %}"
+                    "{% for k in keywords %}"
+                    "{% set ns.items = ns.items + [k] %}{% break %}"
+                    "{% endfor %}"
+                    "Vocab={{ ns.items | join(';') }} Lang={{ language }}"
+                ),
+                CONF_STT_KEYWORDS: ["Sonos"],
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Empty Render",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: "{% if false %}{{ keywords }}{% endif %}",
+                CONF_STT_KEYWORDS: ["Sonos"],
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Bad Template",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: "{{ unclosed",
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    async def pcm_stream() -> AsyncGenerator[bytes]:
+        yield b"\x01\x00" * 800
+
+    async def ogg_stream() -> AsyncGenerator[bytes]:
+        yield b"OggS\x00\x02\x00\x00"
+
+    # 1. Default prompt places comma-separated vocabulary ahead of instruction without ".."
+    mock_radiance.chat_completion_text = "  Turn on the Sonos for Bob Jr.  "
+    ent_def = stt.async_get_speech_to_text_entity(hass, "stt.chat_default")
+    assert ent_def is not None
+    res_def = [
+        item
+        async for item in ent_def.internal_async_process_audio_stream_with_progress(
+            _pcm_metadata(), pcm_stream()
+        )
+    ]
+    assert len(res_def) == 1
+    assert isinstance(res_def[0], stt.SpeechResult)
+    assert res_def[0].result is stt.SpeechResultState.SUCCESS
+    assert res_def[0].text == "Turn on the Sonos for Bob Jr."
+
+    req_def = mock_radiance.chat_requests[-1][0]
+    assert req_def["temperature"] == 0.0
+    assert req_def["max_tokens"] == DEFAULT_STT_CHAT_MAX_TOKENS
+    assert req_def["enable_thinking"] is False
+    assert req_def["reasoning_effort"] == "none"
+    assert req_def["messages"][0]["content"] == (
+        "Speech-to-text transcription. "
+        "Possible proper nouns and device names: Sonos, Bob Jr. "
+        "Output the complete verbatim transcript of all words spoken in the audio."
+    )
+    user_parts = req_def["messages"][1]["content"]
+    assert user_parts[0]["type"] == "input_audio"
+    assert user_parts[0]["input_audio"]["format"] == "wav"
+    assert user_parts[1] == {"type": "text", "text": DEFAULT_STT_CHAT_USER_PROMPT}
+
+    # 2. Custom prompt without {{ keywords }} prepends vocabulary + renders {{ language }} + OGG
+    ogg_meta = stt.SpeechMetadata(
+        language="fr-FR",
+        format=stt.AudioFormats.OGG,
+        codec=stt.AudioCodecs.OPUS,
+        bit_rate=stt.AudioBitRates.BITRATE_16,
+        sample_rate=stt.AudioSampleRates.SAMPLERATE_16000,
+        channel=stt.AudioChannels.CHANNEL_MONO,
+    )
+    ent_no_kw = stt.async_get_speech_to_text_entity(hass, "stt.chat_custom_no_kw")
+    assert ent_no_kw is not None
+    await ent_no_kw.internal_async_process_audio_stream(ogg_meta, ogg_stream())
+    req_no_kw = mock_radiance.chat_requests[-1][0]
+    assert req_no_kw["messages"][0]["content"] == (
+        "Possible proper nouns and device names: Sonos.\n\n"
+        "Transcribe fr-FR audio accurately."
+    )
+    assert req_no_kw["messages"][1]["content"][0]["input_audio"]["format"] == "ogg"
+
+    # 3. Custom prompt referencing {{ keywords }} renders verbatim
+    ent_kw = stt.async_get_speech_to_text_entity(hass, "stt.chat_custom_with_kw")
+    assert ent_kw is not None
+    await ent_kw.internal_async_process_audio_stream(_pcm_metadata(), pcm_stream())
+    assert (
+        mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        == "Vocab=Sonos Lang=en-US"
+    )
+
+    # 4. Empty-rendering {{ keywords }} template falls back to default with keywords inserted
+    ent_empty = stt.async_get_speech_to_text_entity(hass, "stt.chat_empty_render")
+    assert ent_empty is not None
+    await ent_empty.internal_async_process_audio_stream(_pcm_metadata(), pcm_stream())
+    assert mock_radiance.chat_requests[-1][0]["messages"][0]["content"] == (
+        "Speech-to-text transcription. "
+        "Possible proper nouns and device names: Sonos. "
+        "Output the complete verbatim transcript of all words spoken in the audio."
+    )
+
+    # 5. Invalid Jinja template returns SpeechResultState.ERROR
+    ent_bad = stt.async_get_speech_to_text_entity(hass, "stt.chat_bad_template")
+    assert ent_bad is not None
+    bad_res = await ent_bad.internal_async_process_audio_stream(
+        _pcm_metadata(), pcm_stream()
+    )
+    assert bad_res.result is stt.SpeechResultState.ERROR
+
+
+async def test_stt_chat_supported_languages_and_base_lora_card_lookup(
+    hass: HomeAssistant, mock_radiance: MockRadianceServer
+) -> None:
+    """Chat STT exposes broad multilingual BCP-47 list and resolves base:lora model cards."""
+    _add_multimodal_audio_model(mock_radiance)
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Lora STT",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b:home",
+                CONF_STT_MODE: STT_MODE_CHAT,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="ASR STT",
+            unique_id=None,
+            data={CONF_MODEL: "qwen3-asr"},
+        ),
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    # Coordinator falls back to base model card for cold/unlisted base:lora name
+    base_card = entry.runtime_data.coordinator.get_model_card(
+        "nemotron-3.5-bolt-e4b:home"
+    )
+    assert base_card is not None
+    assert base_card.id == "nemotron-3.5-bolt-e4b"
+
+    chat_entity = stt.async_get_speech_to_text_entity(hass, "stt.chat_lora_stt")
+    asr_entity = stt.async_get_speech_to_text_entity(hass, "stt.asr_stt")
+    assert chat_entity is not None
+    assert asr_entity is not None
+
+    assert set(SUPPORTED_LANGUAGES).issubset(CHAT_SUPPORTED_LANGUAGES)
+    assert chat_entity.supported_languages == CHAT_SUPPORTED_LANGUAGES
+    for lang in ("yue-HK", "uk-UA", "he-IL", "no-NO", "en-GB", "pt-BR"):
+        assert lang in chat_entity.supported_languages
+
+    assert asr_entity.supported_languages == SUPPORTED_LANGUAGES
+    assert "uk-UA" not in asr_entity.supported_languages
+
+
+async def test_stt_chat_sampling_thinking_headroom_and_length_warning(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: Any,
+) -> None:
+    """Chat STT handles explicit overrides, thinking budget headroom, unlimited thinking, and length warning."""
+    _add_multimodal_audio_model(mock_radiance)
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Overrides",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_TEMPERATURE: 0.2,
+                CONF_TOP_P: 0.9,
+                CONF_MAX_TOKENS: 1024,
+                CONF_THINKING_MODE: THINKING_MODE_EFFORT,
+                CONF_REASONING_EFFORT: "low",
+                CONF_REASONING_MAX_TOKENS: 256,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Budget Headroom",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_THINKING_MODE: THINKING_MODE_DEFAULT,
+                CONF_REASONING_MAX_TOKENS: 300,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Unlimited Thinking",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_THINKING_MODE: THINKING_MODE_EFFORT,
+                CONF_REASONING_EFFORT: "medium",
+            },
+        ),
+    ]
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    async def pcm_stream() -> AsyncGenerator[bytes]:
+        yield b"\x01\x00" * 800
+
+    # 1. Explicit overrides respected
+    ent_ovr = stt.async_get_speech_to_text_entity(hass, "stt.chat_overrides")
+    assert ent_ovr is not None
+    await ent_ovr.internal_async_process_audio_stream(_pcm_metadata(), pcm_stream())
+    req_ovr = mock_radiance.chat_requests[-1][0]
+    assert req_ovr["temperature"] == 0.2
+    assert req_ovr["top_p"] == 0.9
+    assert req_ovr["max_tokens"] == 1024
+    assert req_ovr["reasoning_effort"] == "low"
+    assert req_ovr["reasoning"] == {"max_tokens": 256}
+    assert "enable_thinking" not in req_ovr
+
+    # 2. Blank max_tokens + thinking budget -> expands to 512 + budget
+    ent_budget = stt.async_get_speech_to_text_entity(hass, "stt.chat_budget_headroom")
+    assert ent_budget is not None
+    await ent_budget.internal_async_process_audio_stream(_pcm_metadata(), pcm_stream())
+    req_budget = mock_radiance.chat_requests[-1][0]
+    assert req_budget["max_tokens"] == DEFAULT_STT_CHAT_MAX_TOKENS + 300
+    assert req_budget["reasoning"] == {"max_tokens": 300}
+
+    # 3. Blank max_tokens + thinking enabled without budget -> omits max_tokens
+    ent_unlim = stt.async_get_speech_to_text_entity(hass, "stt.chat_unlimited_thinking")
+    assert ent_unlim is not None
+    mock_radiance.chat_completion_text = ""
+    mock_radiance.chat_completion_finish_reason = "length"
+    with caplog.at_level(logging.WARNING, logger="custom_components.radiance"):
+        caplog.clear()
+        res_empty = await ent_unlim.internal_async_process_audio_stream(
+            _pcm_metadata(), pcm_stream()
+        )
+    assert res_empty.result is stt.SpeechResultState.SUCCESS
+    assert res_empty.text == ""
+    req_unlim = mock_radiance.chat_requests[-1][0]
+    assert "max_tokens" not in req_unlim
+    assert req_unlim["reasoning_effort"] == "medium"
+    assert "finish_reason=length" in caplog.text
+
+
+async def test_stt_chat_prewarm_language_resolution_and_debug_redaction(
+    hass: HomeAssistant,
+    mock_radiance: MockRadianceServer,
+    caplog: Any,
+    monkeypatch: Any,
+) -> None:
+    """Chat STT pre-warms with matching language/thinking params and redacts base64 audio."""
+    _add_multimodal_audio_model(mock_radiance)
+
+    @dataclass
+    class _FakePipeline:
+        stt_engine: str | None
+        stt_language: str | None
+
+    fake_ap = ModuleType("homeassistant.components.assist_pipeline")
+    fake_ap.PipelineNotFound = KeyError  # type: ignore[attr-defined]
+    fake_ap.async_get_pipeline = lambda _hass: _FakePipeline(  # type: ignore[attr-defined]
+        stt_engine="stt.chat_warm", stt_language="de-DE"
+    )
+    fake_ap.async_get_pipelines = lambda _hass: [  # type: ignore[attr-defined]
+        _FakePipeline(stt_engine="stt.chat_warm", stt_language="de-DE")
+    ]
+    monkeypatch.setitem(
+        sys.modules, "homeassistant.components.assist_pipeline", fake_ap
+    )
+    hass.config.components.add("assist_pipeline")
+
+    subentries = [
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Warm",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: "Transcribe ({{ language }}).",
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+                CONF_DEBUG_LOG_PROMPTS: True,
+                CONF_DEBUG_LOG_RESPONSES: True,
+            },
+        ),
+        ConfigSubentryData(
+            subentry_type=SUBENTRY_STT,
+            title="Chat Fallback Lang",
+            unique_id=None,
+            data={
+                CONF_MODEL: "nemotron-3.5-bolt-e4b",
+                CONF_STT_MODE: STT_MODE_CHAT,
+                CONF_STT_CHAT_PROMPT: "Fallback ({{ language }}).",
+                CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
+            },
+        ),
+    ]
+    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+
+    # Initial pre-warm resolved de-DE from Assist pipeline for stt.chat_warm
+    warm_reqs = {
+        req[0]["messages"][0]["content"]: req[0] for req in mock_radiance.chat_requests
+    }
+    assert "Transcribe (de-DE)." in warm_reqs
+    assert warm_reqs["Transcribe (de-DE)."]["enable_thinking"] is False
+    assert warm_reqs["Transcribe (de-DE)."]["reasoning_effort"] == "none"
+
+    # stt.chat_fallback_lang had no matching pipeline -> resolved HA config language
+    fallback_prompts = [p for p in warm_reqs if p.startswith("Fallback (")]
+    assert len(fallback_prompts) == 1
+    assert fallback_prompts[0] != "Fallback ()."
+
+    # Live turn updates _last_language so subsequent forced warm uses live language
+    mock_radiance.chat_completion_text = "Hallo Welt"
+    mock_radiance.chat_completion_reasoning = "Heard German greeting."
+    ent = stt.async_get_speech_to_text_entity(hass, "stt.chat_warm")
+    assert ent is not None
+
+    async def pcm_stream() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02" * 800
+
+    es_meta = stt.SpeechMetadata(
+        language="es-MX",
+        format=stt.AudioFormats.WAV,
+        codec=stt.AudioCodecs.PCM,
+        bit_rate=stt.AudioBitRates.BITRATE_16,
+        sample_rate=stt.AudioSampleRates.SAMPLERATE_16000,
+        channel=stt.AudioChannels.CHANNEL_MONO,
+    )
+    with caplog.at_level(logging.DEBUG, logger="custom_components.radiance"):
+        caplog.clear()
+        res = await ent.internal_async_process_audio_stream(es_meta, pcm_stream())
+    assert res.text == "Hallo Welt"
+    assert "Radiance chat STT request for stt.chat_warm" in caplog.text
+    assert "prefix_hash=" in caplog.text
+    assert "Transcribe (es-MX)." in caplog.text
+    assert DEFAULT_STT_CHAT_USER_PROMPT in caplog.text
+    assert "Heard German greeting." in caplog.text
+    assert "Hallo Welt" in caplog.text
+    # Raw base64 audio payload must never appear in logs
+    sent_b64 = mock_radiance.chat_requests[-1][0]["messages"][1]["content"][0][
+        "input_audio"
+    ]["data"]
+    assert sent_b64 not in caplog.text
+
+    warmable = entry.runtime_data.warmable_entities["stt.chat_warm"]
+    assert await warmable.async_warm_cache(force=True) is True
+    assert (
+        mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
+        == "Transcribe (es-MX)."
+    )
+
+    # _sanitize_messages_for_log redacts input_audio.data cleanly
+    sanitized = _sanitize_messages_for_log(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "QUJDRA==", "format": "wav"},
+                    },
+                    {"type": "text", "text": DEFAULT_STT_CHAT_USER_PROMPT},
+                ],
+            }
+        ]
+    )
+    assert sanitized[0]["content"][0]["input_audio"] == {
+        "data": "<wav, 8 chars>",
+        "format": "wav",
+    }
+    assert sanitized[0]["content"][1] == {
+        "type": "text",
+        "text": DEFAULT_STT_CHAT_USER_PROMPT,
+    }
+    assert DEFAULT_STT_CHAT_PROMPT.startswith("Speech-to-text transcription.")

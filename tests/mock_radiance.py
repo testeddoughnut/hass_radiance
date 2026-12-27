@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 import json
 from typing import Any
@@ -11,6 +12,10 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 
 from custom_components.radiance.client.media import pcm_to_wav
+
+ALLOWED_AUDIO_FORMATS = frozenset(
+    {"wav", "mp3", "flac", "ogg", "opus", "m4a", "aac", "webm", "aiff"}
+)
 
 
 def _make_png_b64(width: int = 16, height: int = 16) -> str:
@@ -226,6 +231,9 @@ class MockRadianceServer:
         self.raw_sse_chunks: list[bytes] | None = None
         self.chat_response_queue: list[list[dict[str, Any]]] = []
         self.chat_error: tuple[int, dict[str, Any], dict[str, str]] | None = None
+        self.chat_completion_text: str | None = None
+        self.chat_completion_reasoning: str | None = None
+        self.chat_completion_finish_reason: str = "stop"
         self.reject_system_only: bool = False
         self.auto_load_on_request: bool = False
         self.speech_ws_error: str | None = None
@@ -359,6 +367,68 @@ class MockRadianceServer:
         self._maybe_mark_loaded(str(body.get("model", "")))
 
         messages = body.get("messages") or []
+        has_input_audio = False
+        for msg_idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for part_idx, part in enumerate(content):
+                if not isinstance(part, dict) or part.get("type") != "input_audio":
+                    continue
+                has_input_audio = True
+                field = f"messages[{msg_idx}].content[{part_idx}]"
+                audio_obj = part.get("input_audio")
+                if not isinstance(audio_obj, dict):
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": 'expected {"data": ..., "format": ...}',
+                                "type": "invalid_request_error",
+                                "param": f"{field}.input_audio",
+                            }
+                        },
+                        status=400,
+                    )
+                fmt = audio_obj.get("format")
+                if not isinstance(fmt, str) or fmt not in ALLOWED_AUDIO_FORMATS:
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": "unsupported audio format",
+                                "type": "invalid_request_error",
+                                "param": f"{field}.input_audio.format",
+                            }
+                        },
+                        status=400,
+                    )
+                raw_b64 = audio_obj.get("data")
+                if not isinstance(raw_b64, str) or not raw_b64:
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": "invalid base64",
+                                "type": "invalid_request_error",
+                                "param": f"{field}.input_audio.data",
+                            }
+                        },
+                        status=400,
+                    )
+                try:
+                    base64.b64decode(raw_b64, validate=True)
+                except binascii.Error, ValueError:
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": "invalid base64",
+                                "type": "invalid_request_error",
+                                "param": f"{field}.input_audio.data",
+                            }
+                        },
+                        status=400,
+                    )
+
         if (
             self.reject_system_only
             and len(messages) == 1
@@ -376,6 +446,26 @@ class MockRadianceServer:
             )
 
         if not body.get("stream"):
+            if self.chat_completion_text is not None:
+                reply_text = self.chat_completion_text
+            elif has_input_audio:
+                reply_text = self.realtime_transcript
+            else:
+                reply_text = "ok"
+            message_obj: dict[str, Any] = {
+                "role": "assistant",
+                "content": reply_text,
+            }
+            if self.chat_completion_reasoning is not None:
+                message_obj["reasoning_content"] = self.chat_completion_reasoning
+            usage_obj: dict[str, Any] = {
+                "prompt_tokens": 120,
+                "completion_tokens": 1,
+                "total_tokens": 121,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            }
+            if self.chat_completion_reasoning is not None:
+                usage_obj["completion_tokens_details"] = {"reasoning_tokens": 16}
             return web.json_response(
                 {
                     "id": "chatcmpl-test",
@@ -384,16 +474,11 @@ class MockRadianceServer:
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
-                            "finish_reason": "stop",
+                            "message": message_obj,
+                            "finish_reason": self.chat_completion_finish_reason,
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": 120,
-                        "completion_tokens": 1,
-                        "total_tokens": 121,
-                        "prompt_tokens_details": {"cached_tokens": 0},
-                    },
+                    "usage": usage_obj,
                 }
             )
 

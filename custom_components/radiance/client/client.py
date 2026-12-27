@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import contextlib
 import json
@@ -54,6 +55,9 @@ MODEL_LOAD_ERROR_CODES = frozenset(
 
 # Minimum audio Radiance's /v1/realtime accepts on input_audio_buffer.commit (100 ms)
 REALTIME_MIN_COMMIT_SECONDS = 0.1
+
+# Default user-turn text anchor paired with `input_audio` for multimodal chat STT
+DEFAULT_AUDIO_CHAT_USER_PROMPT = "Transcribe the full audio verbatim."
 
 
 def normalize_base_url(url: str) -> str:
@@ -894,6 +898,53 @@ class RadianceClient:
             if isinstance(text, str):
                 return text
         raise RadianceError("Unexpected /v1/audio/transcriptions response")
+
+    async def transcribe_audio_chat(
+        self,
+        model: str,
+        audio_bytes: bytes,
+        *,
+        audio_format: str = "wav",
+        system_prompt: str | None = None,
+        user_prompt: str | None = DEFAULT_AUDIO_CHAT_USER_PROMPT,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        max_tokens: int | None = None,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> ChatCompletionResponse:
+        """Transcribe audio via a multimodal LLM on POST /v1/chat/completions."""
+        encoded = base64.b64encode(audio_bytes).decode("ascii")
+        user_parts: list[dict[str, Any]] = [
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": encoded,
+                    "format": audio_format,
+                },
+            }
+        ]
+        if user_prompt and user_prompt.strip():
+            user_parts.append({"type": "text", "text": user_prompt.strip()})
+
+        messages: list[dict[str, Any]] = []
+        if system_prompt and system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({"role": "user", "content": user_parts})
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if max_tokens is not None and max_tokens > 0:
+            payload["max_tokens"] = max_tokens
+        if extra_params:
+            payload.update(extra_params)
+
+        return await self.chat_completion(payload)
 
     async def stream_transcription(
         self,

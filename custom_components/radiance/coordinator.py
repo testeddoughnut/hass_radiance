@@ -175,8 +175,13 @@ class RadianceCoordinator(DataUpdateCoordinator[RadianceCoordinatorData]):
         )
 
     def get_model_card(self, model_id: str) -> ModelCard | None:
-        """Return the latest ModelCard for model_id if known."""
-        return self.data.models.get(model_id)
+        """Return the latest ModelCard for model_id (or its base model for base:lora)."""
+        card = self.data.models.get(model_id)
+        if card is not None:
+            return card
+        if ":" in model_id:
+            return self.data.models.get(model_id.partition(":")[0])
+        return None
 
     def get_model_generation(self, model_id: str) -> tuple[int, int]:
         """Return the current (loads, restores) generation for a model, alias, or LoRA."""

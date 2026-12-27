@@ -229,6 +229,14 @@ def _sanitize_messages_for_log(messages: list[dict[str, Any]]) -> list[dict[str,
                     if isinstance(file_obj.get("file_data"), str):
                         file_obj["file_data"] = _redact_data_url(file_obj["file_data"])
                     clean_parts.append({**part, "file": file_obj})
+                elif part.get("type") == "input_audio" and isinstance(
+                    part.get("input_audio"), dict
+                ):
+                    audio_obj = dict(part["input_audio"])
+                    if isinstance(audio_obj.get("data"), str):
+                        fmt = audio_obj.get("format") or "audio"
+                        audio_obj["data"] = f"<{fmt}, {len(audio_obj['data'])} chars>"
+                    clean_parts.append({**part, "input_audio": audio_obj})
                 else:
                     clean_parts.append(part)
             sanitized.append({**msg, "content": clean_parts})
@@ -335,10 +343,14 @@ def encode_attachments(
     return parts
 
 
-def build_thinking_params(options: Mapping[str, Any]) -> dict[str, Any]:
+def build_thinking_params(
+    options: Mapping[str, Any],
+    *,
+    default_mode: str = THINKING_MODE_DEFAULT,
+) -> dict[str, Any]:
     """Build Radiance-native thinking / reasoning request fields from options."""
     params: dict[str, Any] = {}
-    mode = options.get(CONF_THINKING_MODE, THINKING_MODE_DEFAULT)
+    mode = options.get(CONF_THINKING_MODE, default_mode)
     if mode == THINKING_MODE_OFF:
         params["enable_thinking"] = False
         params["reasoning_effort"] = "none"
