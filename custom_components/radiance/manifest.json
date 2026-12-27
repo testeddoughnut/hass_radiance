@@ -1,14 +1,21 @@
 {
   "domain": "radiance",
   "name": "Radiance",
-  "after_dependencies": ["assist_pipeline", "intent"],
-  "codeowners": ["@testeddoughnut"],
+  "after_dependencies": [
+    "assist_pipeline",
+    "intent"
+  ],
+  "codeowners": [
+    "@testeddoughnut"
+  ],
   "config_flow": true,
-  "dependencies": ["conversation"],
+  "dependencies": [
+    "conversation"
+  ],
   "documentation": "https://github.com/testeddoughnut/hass_radiance",
   "integration_type": "service",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/testeddoughnut/hass_radiance/issues",
   "requirements": [],
-  "version": "0.0.0"
+  "version": "0.2.0-beta.2"
 }
