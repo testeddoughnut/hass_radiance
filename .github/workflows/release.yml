@@ -185,6 +185,6 @@ jobs:
           else
             GH_ARGS+=(--latest)
           fi
-          RELEASE_URL="$(gh release create "${GH_ARGS[@]}")"
+          RELEASE_URL="$(gh release create "${GH_ARGS[@]}" | tail -n 1)"
           echo "$RELEASE_URL"
           echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"

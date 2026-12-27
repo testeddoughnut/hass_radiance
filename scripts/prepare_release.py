@@ -368,7 +368,7 @@ def stamp_version(
 
     if lock:
         subprocess.run(
-            ["uv", "lock", "--offline"],
+            ["uv", "lock"],
             cwd=repo_root,
             check=True,
         )
@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lock",
         action="store_true",
-        help="Run `uv lock --offline` after stamping.",
+        help="Run `uv lock` after stamping.",
     )
     parser.add_argument(
         "--repo",
