@@ -20,7 +20,7 @@ Replace separate OpenAI, Ollama, Wyoming, and local-LLM integrations with a sing
   - Automatic voice discovery via `GET /v1/audio/voices` (voice library + built-in voices, without waking cold models), Jinja-templated voice `instructions` (with per-call override & TTS cache participation), and batch HTTP fallback (`POST /v1/audio/speech`).
 - **Low-Latency Streaming STT (`stt`):**
   - Streams raw 16 kHz PCM binary frames directly into `WS /v1/realtime` (`turn_detection: null`, HA Assist VAD controlled) with live `PartialSpeechResult` updates and multi-turn accumulation.
-  - Flexible language modes (`auto-detect`, `match Assist pipeline`, or `specific language`), Jinja-templated context prompts, custom keywords, Home Assistant TargetSelector vocabulary preseeding (floors, areas, devices, entities, labels with exclusions), built-in context-echo hallucination suppression, opt-in prefix-cache pre-warming, and batch HTTP fallback (`POST /v1/audio/transcriptions`).
+  - Flexible language modes (`auto-detect`, `match Assist pipeline`, or `specific language`), Jinja-templated context prompts, custom keywords, Home Assistant TargetSelector vocabulary preseeding (floors, areas, devices, entities, labels with exclusions), opt-in prefix-cache pre-warming, and batch HTTP fallback (`POST /v1/audio/transcriptions`).
 - **Basic Fleet & GPU Monitoring (`binary_sensor`, `sensor`):**
   - Server health, loaded model count, requests in flight, uptime, per-model state (`cold`/`loading`/`open`/`parked`), and per-GPU VRAM, utilization, temperature, and power via `/admin/fleet` (degrades gracefully if `/admin/fleet` is unauthorized or disabled).
 

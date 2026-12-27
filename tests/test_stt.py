@@ -31,14 +31,9 @@ from custom_components.radiance.const import (
     DOMAIN,
     PREWARM_MODE_WHEN_LOADED,
     SERVICE_WARM_CACHE,
-    STT_LANGUAGE_MODE_AUTO,
     STT_LANGUAGE_MODE_CUSTOM,
     STT_LANGUAGE_MODE_PIPELINE,
     SUBENTRY_STT,
-)
-from custom_components.radiance.stt import (
-    _is_context_echo,
-    _strip_trailing_keyword_echo,
 )
 
 from .conftest import setup_radiance_entry
@@ -365,163 +360,15 @@ async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclu
     assert "Parlor" in tr_cfg_2["prompt"].splitlines()[1:]
 
 
-def test_stt_echo_guard_heuristics() -> None:
-    """Echo guard catches verbatim/partial context dumps without false positives."""
-    keywords = [
-        "First",
-        "Second",
-        "Amelia's Bedroom",
-        "Master Bedroom",
-        "Loft",
-        "Front Door",
-        "Kitchen",
-        "Living Room",
-        "Living Room Light",
-        "Loft Light",
-        "Master Bedroom Light",
-        "Office Light",
-    ]
-    # Full verbatim keyword echo
-    assert _is_context_echo(", ".join(keywords), prompt=None, keywords=keywords) is True
-    # Truncated prefix echo with slightly drifted punctuation
-    assert (
-        _is_context_echo(
-            "First. Second. Amelia's Bedroom, Master Bedroom, Loft",
-            prompt=None,
-            keywords=keywords,
-        )
-        is True
-    )
-    # Gapped ordered keyword dump
-    assert (
-        _is_context_echo(
-            "First, Amelia's Bedroom, Front Door, Living Room, Office Light",
-            prompt=None,
-            keywords=keywords,
-        )
-        is True
-    )
-    # Custom prompt echoed verbatim
-    assert (
-        _is_context_echo(
-            "Smart home voice commands for the Bennett house.",
-            prompt="Smart home voice commands for the Bennett house",
-            keywords=None,
-        )
-        is True
-    )
-
-    # Legitimate short answers and commands MUST NOT be suppressed
-    assert _is_context_echo("Living Room", prompt=None, keywords=keywords) is False
-    assert (
-        _is_context_echo("Master Bedroom Light", prompt=None, keywords=keywords)
-        is False
-    )
-    assert (
-        _is_context_echo(
-            "Living room light and master bedroom light",
-            prompt=None,
-            keywords=keywords,
-        )
-        is False
-    )
-    assert (
-        _is_context_echo(
-            "Turn off the Kitchen, Living Room, and Office Light",
-            prompt=None,
-            keywords=keywords,
-        )
-        is False
-    )
-    assert (
-        _is_context_echo(
-            "What time is it?",
-            prompt="Smart home voice commands for the Bennett house",
-            keywords=keywords,
-        )
-        is False
-    )
-
-
-def test_stt_trailing_keyword_echo_trimming() -> None:
-    """Trailing keyword-list continuations are trimmed while preserving spoken text."""
-    kws = ["Coolertron 3000", "Alice Smith", "J. Bob Smith"]
-    assert (
-        _strip_trailing_keyword_echo(
-            "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?",
-            keywords=kws,
-        )
-        == "What's the status of the Coolertron 3000?"
-    )
-    assert (
-        _strip_trailing_keyword_echo(
-            "What's the status of the Coolertron 3000? Alice Smith, J. Bob Smith.",
-            keywords=kws,
-        )
-        == "What's the status of the Coolertron 3000?"
-    )
-    assert (
-        _strip_trailing_keyword_echo(
-            "Check the Coolertron 3000, Alice Smith, J. Bob Smith",
-            keywords=kws,
-        )
-        == "Check the Coolertron 3000"
-    )
-
-    # Legitimate utterances must remain intact
-    device_kws = ["Kitchen", "Living Room", "Office Light"]
-    assert (
-        _strip_trailing_keyword_echo(
-            "Turn off the Kitchen, Living Room, and Office Light",
-            keywords=device_kws,
-        )
-        == "Turn off the Kitchen, Living Room, and Office Light"
-    )
-    assert (
-        _strip_trailing_keyword_echo(
-            "Check Alice Smith, J. Bob Smith?",
-            keywords=kws,
-        )
-        == "Check Alice Smith, J. Bob Smith?"
-    )
-    assert (
-        _strip_trailing_keyword_echo(
-            "What's the status of the Coolertron 3000?",
-            keywords=kws,
-        )
-        == "What's the status of the Coolertron 3000?"
-    )
-    # Full-utterance echoes (anchor_start == 0) are left to _is_context_echo
-    assert (
-        _strip_trailing_keyword_echo(
-            "Coolertron 3000, Alice Smith, J. Bob Smith",
-            keywords=kws,
-        )
-        == "Coolertron 3000, Alice Smith, J. Bob Smith"
-    )
-
-
-async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
+async def test_stt_realtime_default_delay_and_keywords_only_prompt(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
-    """Realtime and batch STT trim trailing keyword continuations and default delay to medium."""
-    hallucinated = (
-        "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?"
-    )
-    mock_radiance.realtime_partials = [
-        (
-            "What's the status of the Coolertron 3000",
-            ", Alice Smith, J. Bob Smith?",
-        )
-    ]
-    mock_radiance.realtime_transcript = hallucinated
-    mock_radiance.transcription_text = hallucinated
-
+    """Unset delay defaults to medium and keywords-only prompts format one per line."""
     kws = ["Coolertron 3000", "Alice Smith", "J. Bob Smith"]
     subentries = [
         ConfigSubentryData(
             subentry_type=SUBENTRY_STT,
-            title="Trim Realtime ASR",
+            title="Default Delay RT ASR",
             unique_id=None,
             data={
                 CONF_MODEL: "qwen3-asr",
@@ -531,7 +378,7 @@ async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
         ),
         ConfigSubentryData(
             subentry_type=SUBENTRY_STT,
-            title="Trim Batch ASR",
+            title="Keywords Only Batch ASR",
             unique_id=None,
             data={
                 CONF_MODEL: "qwen3-asr",
@@ -546,7 +393,7 @@ async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
         yield b"\x00" * 2000
         yield b"\x00" * 2000
 
-    rt_entity = stt.async_get_speech_to_text_entity(hass, "stt.trim_realtime_asr")
+    rt_entity = stt.async_get_speech_to_text_entity(hass, "stt.default_delay_rt_asr")
     assert rt_entity is not None
     rt_results = [
         item
@@ -554,12 +401,10 @@ async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
             _pcm_metadata(), mic_stream()
         )
     ]
-    partials = [r.text for r in rt_results if isinstance(r, stt.PartialSpeechResult)]
     finals = [r for r in rt_results if isinstance(r, stt.SpeechResult)]
-    assert all("Alice" not in p for p in partials)
     assert len(finals) == 1
     assert finals[0].result is stt.SpeechResultState.SUCCESS
-    assert finals[0].text == "What's the status of the Coolertron 3000?"
+    assert finals[0].text == "turn on the kitchen lights"
 
     tr_cfg = mock_radiance.realtime_updates[-1]["session"]["audio"]["input"][
         "transcription"
@@ -568,89 +413,19 @@ async def test_stt_trailing_keyword_echo_trimmed_in_realtime_and_batch(
     assert tr_cfg["prompt"] == "Coolertron 3000\nAlice Smith\nJ. Bob Smith"
     assert "keywords" not in tr_cfg
 
-    batch_entity = stt.async_get_speech_to_text_entity(hass, "stt.trim_batch_asr")
+    batch_entity = stt.async_get_speech_to_text_entity(
+        hass, "stt.keywords_only_batch_asr"
+    )
     assert batch_entity is not None
     batch_res = await batch_entity.internal_async_process_audio_stream(
         _pcm_metadata(), mic_stream()
     )
     assert batch_res.result is stt.SpeechResultState.SUCCESS
-    assert batch_res.text == "What's the status of the Coolertron 3000?"
-
-
-async def test_stt_echo_guard_suppresses_realtime_and_batch_hallucinations(
-    hass: HomeAssistant, mock_radiance: MockRadianceServer
-) -> None:
-    """Realtime and batch STT suppress context-echo transcripts cleanly."""
-    echo_text = "First, Second, Amelia's Bedroom, Master Bedroom, Loft, Front Door"
-    mock_radiance.realtime_partials = [
-        ("First, Second, Amelia's Bedroom, ", "Master Bedroom, Loft")
-    ]
-    mock_radiance.realtime_transcript = echo_text
-
-    subentries = [
-        ConfigSubentryData(
-            subentry_type=SUBENTRY_STT,
-            title="Echo Realtime ASR",
-            unique_id=None,
-            data={
-                CONF_MODEL: "qwen3-asr",
-                CONF_STREAMING: True,
-                CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
-                CONF_STT_KEYWORDS: [
-                    "First",
-                    "Second",
-                    "Amelia's Bedroom",
-                    "Master Bedroom",
-                    "Loft",
-                    "Front Door",
-                ],
-            },
-        ),
-        ConfigSubentryData(
-            subentry_type=SUBENTRY_STT,
-            title="Echo Batch ASR",
-            unique_id=None,
-            data={
-                CONF_MODEL: "qwen3-asr",
-                CONF_STREAMING: False,
-                CONF_STT_KEYWORDS: [
-                    "First",
-                    "Second",
-                    "Amelia's Bedroom",
-                    "Master Bedroom",
-                    "Loft",
-                    "Front Door",
-                ],
-            },
-        ),
-    ]
-    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
-
-    async def mic_stream() -> AsyncGenerator[bytes]:
-        yield b"\x00" * 2000
-        yield b"\x00" * 2000
-
-    rt_entity = stt.async_get_speech_to_text_entity(hass, "stt.echo_realtime_asr")
-    assert rt_entity is not None
-    rt_results = [
-        item
-        async for item in rt_entity.internal_async_process_audio_stream_with_progress(
-            _pcm_metadata(), mic_stream()
-        )
-    ]
-    assert [r for r in rt_results if isinstance(r, stt.PartialSpeechResult)] == []
-    finals = [r for r in rt_results if isinstance(r, stt.SpeechResult)]
-    assert len(finals) == 1
-    assert finals[0].result is stt.SpeechResultState.SUCCESS
-    assert finals[0].text == ""
-
-    batch_entity = stt.async_get_speech_to_text_entity(hass, "stt.echo_batch_asr")
-    assert batch_entity is not None
-    batch_res = await batch_entity.internal_async_process_audio_stream(
-        _pcm_metadata(), mic_stream()
+    assert batch_res.text == "turn on the kitchen lights"
+    assert (
+        mock_radiance.transcription_requests[-1]["prompt"]
+        == "Coolertron 3000\nAlice Smith\nJ. Bob Smith"
     )
-    assert batch_res.result is stt.SpeechResultState.SUCCESS
-    assert batch_res.text == ""
 
 
 async def test_stt_batch_merges_prompt_and_preseeded_keywords(

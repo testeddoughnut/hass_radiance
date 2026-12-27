@@ -449,7 +449,7 @@
               },
               "data_description": {
                 "debug_log_prompts": "Log the full rendered recognition context prompt (including preseeded keywords) sent for realtime transcription, batch transcription, and prefix-cache pre-warming. Only active while debug logging is enabled for Radiance.",
-                "debug_log_responses": "Log final transcripts and suppressed partial context-echo hallucinations. Only active while debug logging is enabled for Radiance."
+                "debug_log_responses": "Log final transcripts returned by Radiance. Only active while debug logging is enabled for Radiance."
               }
             }
           }

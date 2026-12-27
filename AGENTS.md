@@ -26,7 +26,7 @@ custom_components/radiance/
 ├── conversation.py      # Streaming ConversationEntity + follow-up toggle + satellite pre-warming
 ├── ai_task.py           # RadianceAITaskEntity (data/JSON/image/prewarm) & RadianceEvaluationEntity (/v1/systemone)
 ├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity (Jinja instructions)
-├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT (Jinja prompt, TargetSelector preseed, echo guard, prewarm)
+├── stt.py               # Streaming WS (/v1/realtime) + batch HTTP STT (Jinja prompt, TargetSelector preseed, prewarm)
 ├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
 ├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
 ├── icons.json           # MDI icons for entities, warm_cache service, and config flow sections

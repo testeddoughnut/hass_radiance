@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from difflib import SequenceMatcher
 import logging
-import re
 import time
 from typing import TYPE_CHECKING, Any, override
 
@@ -92,22 +90,7 @@ SUPPORTED_LANGUAGES: list[str] = [
 ]
 
 
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
-_LIST_SEP_RE = re.compile(r"^[\s,.;:?!\-\u2013\u2014]+$")
-_LIST_PUNCT_CHARS = frozenset(",;.:?!\n-\u2013\u2014")
-_TERMINAL_PUNCT_RE = re.compile(r"^[.!?…]+$")
 _JINJA_ENV = JinjaEnvironment()
-_MIN_PROMPT_ECHO_WORDS = 4
-_MIN_CONTEXT_SLICE_WORDS = 6
-_MIN_ORDERED_KEYWORD_HITS = 3
-_MIN_ORDERED_KEYWORD_WORDS = 4
-_ECHO_MATCH_RATIO = 0.85
-_CONTEXT_SPAN_RATIO = 0.70
-
-
-def _normalize_words(text: str) -> list[str]:
-    """Return lowercased word tokens for context-echo comparison."""
-    return _WORD_RE.findall(text.casefold())
 
 
 def _template_uses_variable(raw: str, name: str) -> bool:
@@ -117,174 +100,6 @@ def _template_uses_variable(raw: str, name: str) -> bool:
     except TemplateSyntaxError:
         return False
     return name in jinja_meta.find_undeclared_variables(ast)
-
-
-def _ordered_keyword_coverage(
-    transcript_words: list[str],
-    keyword_word_lists: list[list[str]],
-) -> tuple[int, int]:
-    """Count distinct keywords matched in sent order and transcript words covered."""
-    hits = 0
-    covered = 0
-    t_idx = 0
-    t_len = len(transcript_words)
-    for kw_words in keyword_word_lists:
-        k_len = len(kw_words)
-        if k_len == 0 or t_idx + k_len > t_len:
-            continue
-        for pos in range(t_idx, t_len - k_len + 1):
-            if transcript_words[pos : pos + k_len] == kw_words:
-                hits += 1
-                covered += k_len
-                t_idx = pos + k_len
-                break
-    return hits, covered
-
-
-def _is_context_echo(
-    text: str,
-    *,
-    prompt: str | None,
-    keywords: list[str] | None,
-) -> bool:
-    """Return True if a transcript looks like a verbatim/slice echo of sent context."""
-    transcript_words = _normalize_words(text)
-    if not transcript_words:
-        return False
-
-    prompt_words = _normalize_words(prompt) if prompt else []
-    kw_word_lists = [
-        words for kw in (keywords or ()) if (words := _normalize_words(kw))
-    ]
-    kw_flat_words = [w for words in kw_word_lists for w in words]
-
-    # 1. Exact/near-exact echo or long slice of a custom context prompt
-    if len(prompt_words) >= _MIN_PROMPT_ECHO_WORDS:
-        matcher = SequenceMatcher(None, transcript_words, prompt_words, autojunk=False)
-        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
-        matched = sum(b.size for b in blocks)
-        t_ratio = matched / len(transcript_words)
-        p_ratio = matched / len(prompt_words)
-        if t_ratio >= _ECHO_MATCH_RATIO and p_ratio >= _ECHO_MATCH_RATIO:
-            return True
-        if len(transcript_words) >= _MIN_CONTEXT_SLICE_WORDS and blocks:
-            span = (blocks[-1].b + blocks[-1].size) - blocks[0].b
-            if (
-                t_ratio >= _ECHO_MATCH_RATIO
-                and span > 0
-                and matched / span >= _CONTEXT_SPAN_RATIO
-            ):
-                return True
-
-    # 2. Ordered keyword-list dump (catches full, truncated, or slightly gapped echoes)
-    hits = 0
-    if kw_word_lists and len(transcript_words) >= _MIN_ORDERED_KEYWORD_WORDS:
-        hits, covered = _ordered_keyword_coverage(transcript_words, kw_word_lists)
-        if (
-            hits >= _MIN_ORDERED_KEYWORD_HITS
-            and covered / len(transcript_words) >= _ECHO_MATCH_RATIO
-        ):
-            return True
-
-    # 3. Contiguous slice across combined prompt + keywords (handles minor word drift)
-    context_words = prompt_words + kw_flat_words
-    if len(transcript_words) >= _MIN_CONTEXT_SLICE_WORDS and context_words:
-        matcher = SequenceMatcher(None, transcript_words, context_words, autojunk=False)
-        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
-        matched = sum(b.size for b in blocks)
-        if blocks and matched / len(transcript_words) >= _ECHO_MATCH_RATIO:
-            span = (blocks[-1].b + blocks[-1].size) - blocks[0].b
-            # If the match lies inside the keyword list rather than the prompt,
-            # require >= 3 distinct ordered keywords so short multi-device
-            # replies like "living room light and master bedroom light" pass.
-            if (
-                span > 0
-                and matched / span >= _CONTEXT_SPAN_RATIO
-                and (
-                    blocks[0].b < len(prompt_words) or hits >= _MIN_ORDERED_KEYWORD_HITS
-                )
-            ):
-                return True
-
-    return False
-
-
-def _strip_trailing_keyword_echo(
-    text: str,
-    *,
-    keywords: list[str] | None,
-) -> str:
-    """Trim a trailing punctuation-only run of >= 3 ordered keywords from a transcript.
-
-    Catches partial copy-continuation hallucinations (for example,
-    "What's the status of the Coolertron 3000, Alice Smith, J. Bob Smith?")
-    where an autoregressive ASR model appends subsequent keywords from the
-    recognition list after matching a spoken term, without discarding the real
-    utterance.
-    """
-    if not text or not keywords:
-        return text
-
-    kw_word_lists = [words for kw in keywords if (words := _normalize_words(kw))]
-    if len(kw_word_lists) < _MIN_ORDERED_KEYWORD_HITS:
-        return text
-
-    matches = list(_WORD_RE.finditer(text))
-    if not matches:
-        return text
-    words = [m.group(0).casefold() for m in matches]
-    n_tok = len(words)
-
-    memo: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
-
-    def _best_chain(end_tok: int, max_kw_idx: int) -> tuple[tuple[int, int], ...]:
-        state = (end_tok, max_kw_idx)
-        if state in memo:
-            return memo[state]
-        best: tuple[tuple[int, int], ...] = ()
-        for k_idx in range(max_kw_idx, -1, -1):
-            kw_words = kw_word_lists[k_idx]
-            k_len = len(kw_words)
-            start_tok = end_tok - k_len
-            if start_tok < 0 or words[start_tok:end_tok] != kw_words:
-                continue
-            cand: tuple[tuple[int, int], ...] = ((start_tok, end_tok),)
-            if start_tok > 0 and k_idx > 0:
-                gap = text[matches[start_tok - 1].end() : matches[start_tok].start()]
-                if _LIST_SEP_RE.match(gap) and any(
-                    ch in _LIST_PUNCT_CHARS for ch in gap
-                ):
-                    prefix_chain = _best_chain(start_tok, k_idx - 1)
-                    if prefix_chain:
-                        cand = (*prefix_chain, (start_tok, end_tok))
-            if len(cand) > len(best):
-                best = cand
-        memo[state] = best
-        return best
-
-    chain = _best_chain(n_tok, len(kw_word_lists) - 1)
-    if len(chain) < _MIN_ORDERED_KEYWORD_HITS:
-        return text
-
-    anchor_start, anchor_end = chain[0]
-    if anchor_start == 0:
-        return text
-
-    trimmed = text[: matches[anchor_end - 1].end()].rstrip()
-    anchor_gap = text[
-        matches[anchor_end - 1].end() : matches[anchor_end].start()
-    ].strip()
-    if anchor_gap and _TERMINAL_PUNCT_RE.match(anchor_gap):
-        return trimmed + anchor_gap
-
-    tail_punct = text[matches[-1].end() :].strip()
-    if (
-        tail_punct
-        and _TERMINAL_PUNCT_RE.match(tail_punct)
-        and not trimmed.endswith((".", "!", "?", "…"))
-    ):
-        trimmed += tail_punct
-    return trimmed
 
 
 def _entity_names(
@@ -599,51 +414,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             prompt, keywords, prompt_uses_keywords=uses_keywords
         )
 
-    def _filter_echo(
-        self,
-        text: str,
-        *,
-        prompt: str | None,
-        keywords: list[str] | None,
-        is_partial: bool = False,
-    ) -> str:
-        """Suppress full context echoes and trim trailing keyword continuations."""
-        if not text:
-            return text
-        if _is_context_echo(text, prompt=prompt, keywords=keywords):
-            if not is_partial:
-                LOGGER.warning(
-                    "Suppressed likely STT context-echo hallucination for %s: %.120r",
-                    self.model_id,
-                    text,
-                )
-            elif self._debug_log_responses and LOGGER.isEnabledFor(logging.DEBUG):
-                LOGGER.debug(
-                    "Suppressed partial STT context-echo for %s (model=%s): %.120r",
-                    self.entity_id,
-                    self.model_id,
-                    text,
-                )
-            return ""
-        trimmed = _strip_trailing_keyword_echo(text, keywords=keywords)
-        if trimmed != text:
-            if not is_partial:
-                LOGGER.warning(
-                    "Trimmed likely STT trailing keyword-echo hallucination for %s: %.120r -> %.120r",
-                    self.model_id,
-                    text,
-                    trimmed,
-                )
-            elif self._debug_log_responses and LOGGER.isEnabledFor(logging.DEBUG):
-                LOGGER.debug(
-                    "Trimmed partial STT keyword-echo for %s (model=%s): %.120r -> %.120r",
-                    self.entity_id,
-                    self.model_id,
-                    text,
-                    trimmed,
-                )
-        return trimmed
-
     @override
     async def _async_build_prewarm_payload(
         self,
@@ -740,21 +510,10 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 delay=delay,
             ):
                 if event.kind == "partial":
-                    cleaned = self._filter_echo(
-                        event.text,
-                        prompt=prompt,
-                        keywords=keywords,
-                        is_partial=True,
-                    )
-                    if cleaned:
-                        yield stt.PartialSpeechResult(text=cleaned)
+                    if event.text:
+                        yield stt.PartialSpeechResult(text=event.text)
                 else:
                     yielded_final = True
-                    cleaned = self._filter_echo(
-                        event.text,
-                        prompt=prompt,
-                        keywords=keywords,
-                    )
                     if LOGGER.isEnabledFor(logging.DEBUG):
                         duration_ms = round((time.perf_counter() - started) * 1000)
                         LOGGER.debug(
@@ -763,17 +522,17 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                             self.entity_id,
                             self.model_id,
                             duration_ms,
-                            len(cleaned),
+                            len(event.text),
                         )
                         if self._debug_log_responses:
                             LOGGER.debug(
                                 "Radiance realtime STT transcript for %s (model=%s): %r",
                                 self.entity_id,
                                 self.model_id,
-                                cleaned,
+                                event.text,
                             )
                     yield stt.SpeechResult(
-                        cleaned,
+                        event.text,
                         stt.SpeechResultState.SUCCESS,
                     )
         except (RadianceError, HomeAssistantError) as err:
@@ -866,7 +625,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             LOGGER.error("Radiance batch STT error for %s: %s", self.model_id, err)
             return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
 
-        cleaned = self._filter_echo(text, prompt=prompt, keywords=keywords)
         if LOGGER.isEnabledFor(logging.DEBUG):
             duration_ms = round((time.perf_counter() - started) * 1000)
             LOGGER.debug(
@@ -874,13 +632,13 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 self.entity_id,
                 self.model_id,
                 duration_ms,
-                len(cleaned),
+                len(text),
             )
             if self._debug_log_responses:
                 LOGGER.debug(
                     "Radiance batch STT transcript for %s (model=%s): %r",
                     self.entity_id,
                     self.model_id,
-                    cleaned,
+                    text,
                 )
-        return stt.SpeechResult(cleaned, stt.SpeechResultState.SUCCESS)
+        return stt.SpeechResult(text, stt.SpeechResultState.SUCCESS)
