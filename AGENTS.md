@@ -47,7 +47,9 @@ tests/
 └── test_*.py            # Pure client/media unit tests + full HA integration tests per platform
 
 scripts/
-└── smoke_test.py        # Manual live smoke test against a running Radiance server
+├── prepare_release.py   # SemVer tag calculation, metadata stamping, & Conventional Commit changelog builder
+├── smoke_test.py        # Manual live smoke test against a running Radiance server
+└── tests/               # Unit tests for repository helper scripts (`uv run tox -e scripts`)
 
 docs/
 └── UPSTREAM_RADIANCE_RECOMMENDATIONS.md # Documented Radiance server quirks & workarounds
@@ -71,6 +73,7 @@ make full-test     # runs `make test` + `make hassfest`
 
 # Or run checks individually
 uv run pytest
+uv run tox -e scripts
 uv run ruff check custom_components tests scripts
 uv run ruff format --check custom_components tests scripts
 uv run mypy custom_components
@@ -92,13 +95,14 @@ uv run python scripts/smoke_test.py \
   --stt-model qwen3-asr
 ```
 
-### CI Workflows (`.github/workflows/ci.yml`)
+### CI & Release Workflows (`.github/workflows/`)
 
-Every push to `main` and every PR runs:
-
-1. `uvx --with tox-uv tox` (`py314` pytest, `lint` ruff check + format check, `typecheck` mypy on `custom_components`)
-2. Home Assistant `hassfest` validation
-3. `hacs/action` integration validation
+- **`ci.yml`**: Every push to `main` and PR runs:
+  1. `uvx --with tox-uv tox` (`py314` pytest, `lint` ruff check + format check, `typecheck` mypy on `custom_components`) + `0.0.0` version invariant check
+  2. Home Assistant `hassfest` validation
+  3. `hacs/action` integration validation
+- **`scripts.yml`**: Runs `uvx --with tox-uv tox -e scripts` on `push`/`pull_request` filtered to `scripts/**` (or `.github/workflows/scripts.yml`), and on `workflow_dispatch`.
+- **`release.yml`**: Manual `workflow_dispatch` ("click-to-release") taking `bump` (`patch` / `minor` / `major`) and `prerelease` (`bool`). `main` permanently stays at `"0.0.0"` in `manifest.json`, `pyproject.toml`, and `uv.lock`; a `prepare` stage computes the next SemVer tag, builds Conventional Commit release notes, and uploads stamped metadata once, fans out to parallel `tox`, `hassfest`, and `hacs/action` validation jobs, and then pauses `publish` on the `release` GitHub Environment for human approval before pushing the detached annotated `vX.Y.Z` tag (`main` untouched) and creating the GitHub Release.
 
 Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_components` pass before finishing a task.
 

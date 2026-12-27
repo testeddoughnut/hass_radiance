@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version increment (patch/minor/major)"
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      prerelease:
+        description: "Publish as a beta pre-release (-beta.N)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Fetch all tags
+        run: git fetch --tags --force origin "+refs/tags/*:refs/tags/*"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Compute version, stamp files, and build changelog
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          ARGS=(
+            --bump "$BUMP"
+            --stamp
+            --lock
+            --repo "$REPO"
+            --notes-file "${RUNNER_TEMP}/release-notes.md"
+            --github-output "$GITHUB_OUTPUT"
+            --step-summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          python3 scripts/prepare_release.py "${ARGS[@]}"
+      - name: Upload stamped project files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          if-no-files-found: error
+          retention-days: 5
+          path: |
+            custom_components/radiance/manifest.json
+            pyproject.toml
+            uv.lock
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          if-no-files-found: error
+          retention-days: 5
+          path: ${{ runner.temp }}/release-notes.md
+
+  tox:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Run tox (lint, typecheck, tests)
+        run: uvx --with tox-uv tox
+
+  hassfest:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - uses: hacs/action@main
+        with:
+          category: integration
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [prepare, tox, hassfest, hacs]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment:
+      name: release
+      url: ${{ steps.gh_release.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Fetch existing tags
+        run: git fetch --tags --force origin "+refs/tags/*:refs/tags/*"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release-files
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}
+      - name: Create detached release commit and push tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists on origin; aborting." >&2
+            exit 1
+          fi
+          install -m 0644 "${RUNNER_TEMP}/release-files/custom_components/radiance/manifest.json" custom_components/radiance/manifest.json
+          install -m 0644 "${RUNNER_TEMP}/release-files/pyproject.toml" pyproject.toml
+          install -m 0644 "${RUNNER_TEMP}/release-files/uv.lock" uv.lock
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach HEAD
+          git add custom_components/radiance/manifest.json pyproject.toml uv.lock
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+      - name: Create GitHub Release
+        id: gh_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          GH_ARGS=(
+            "${TAG}"
+            --title "${TAG}"
+            --notes-file "${RUNNER_TEMP}/release-notes.md"
+            --verify-tag
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            GH_ARGS+=(--prerelease)
+          else
+            GH_ARGS+=(--latest)
+          fi
+          RELEASE_URL="$(gh release create "${GH_ARGS[@]}")"
+          echo "$RELEASE_URL"
+          echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
