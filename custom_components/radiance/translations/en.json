@@ -419,18 +419,16 @@
             "language": "Language",
             "prompt": "Context prompt",
             "chat_prompt": "System prompt",
-            "keywords": "Custom keywords",
-            "preseed_targets": "Preseed vocabulary from Home Assistant"
+            "keywords": "Keywords"
           },
           "data_description": {
             "mode": "**Streaming ASR** streams 16-bit mono PCM live over WebSocket for partial transcripts; **Buffered ASR** sends complete audio to /v1/audio/transcriptions; **Multimodal LLM** sends audio to /v1/chat/completions for audio-capable chat models.",
             "delay": "How long realtime streaming waits before finalizing partial words. Lower values respond faster; higher values improve phrasing accuracy and reduce mid-utterance lock-ins.",
             "language_mode": "How transcription language is chosen. **Auto-detect** lets the speech model detect the spoken language and silence cleanly; **Match Assist pipeline** forces the pipeline language; **Specific language** forces a chosen language.",
             "language": "Specific language to force for transcription. Forcing a language may reduce silence rejection on some speech models.",
-            "prompt": "Optional background context or vocabulary formatting sent to the speech model. Do not enter chat or formatting instructions (speech models are not instruction-following LLMs and may echo instructions). Supports Home Assistant Jinja templates with a `keywords` list variable containing your custom and preseeded vocabulary (for example, joining `keywords` with commas or newlines using the `join` filter). If `keywords` is omitted or the prompt is blank, keywords are appended one per line automatically. Avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
+            "prompt": "Optional background context or vocabulary formatting sent to the speech model. Do not enter chat or formatting instructions (speech models are not instruction-following LLMs and may echo instructions). Supports Home Assistant Jinja templates with a `keywords` list variable containing your configured keywords (for example, joining `keywords` with commas or newlines using the `join` filter). If `keywords` is omitted or the prompt is blank, keywords are appended one per line automatically. Avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses.",
             "chat_prompt": "System prompt instructing the multimodal LLM how to transcribe audio. Leave blank to restore the default verbatim transcription prompt. Supports Home Assistant Jinja templates with `keywords` (list) and `language` (active Assist language) variables; when `keywords` is omitted from the template, vocabulary is inserted automatically ahead of the instruction. Avoid rapidly changing values when using prefix-cache pre-warming, as dynamic content causes KV-cache misses (and multi-language Assist pipelines referencing `language` can miss pre-warmed caches when the active language changes).",
-            "keywords": "Specific names, places, or terms to bias transcription toward.",
-            "preseed_targets": "Select Home Assistant floors, areas, devices, entities, or labels whose names and aliases are included as recognition keywords. Labels expand to all tagged areas, devices, and entities; use **Exclude target** below to omit specific items from selected labels. New setups include persons by default; keeping this list focused reduces silence hallucinations."
+            "keywords": "Uncommon proper nouns, spoken first names, pet names, or specialized terms to bias transcription toward. Click **Add** and enter short spoken names or terms rather than full names; keeping this list focused reduces silence hallucinations."
           },
           "sections": {
             "model_settings": {
@@ -479,7 +477,7 @@
                 "debug_log_responses": "Log transcripts"
               },
               "data_description": {
-                "debug_log_prompts": "Log the rendered recognition prompt (including preseeded keywords) sent for transcription and prefix-cache pre-warming. Base64 audio payloads are never logged. Only active while debug logging is enabled for Radiance.",
+                "debug_log_prompts": "Log the rendered recognition prompt (including keywords) sent for transcription and prefix-cache pre-warming. Base64 audio payloads are never logged. Only active while debug logging is enabled for Radiance.",
                 "debug_log_responses": "Log final transcripts (and thinking content in multimodal LLM mode). Only active while debug logging is enabled for Radiance."
               }
             }

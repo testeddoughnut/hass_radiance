@@ -15,22 +15,13 @@ from homeassistant.config_entries import (
     SubentryFlowResult,
 )
 from homeassistant.const import (
-    CONF_EXCLUDE,
     CONF_LLM_HASS_API,
     CONF_NAME,
     CONF_PROMPT,
-    TargetKey,
 )
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import SectionConfig, section
-from homeassistant.helpers import (
-    area_registry as ar,
-    device_registry as dr,
-    entity_registry as er,
-    floor_registry as fr,
-    label_registry as lr,
-    llm,
-)
+from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.field_visibility import ConditionOperator
 from homeassistant.helpers.selector import (
@@ -44,7 +35,6 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
-    TargetSelector,
     TemplateSelector,
     TextSelector,
     TextSelectorConfig,
@@ -92,7 +82,6 @@ from .const import (
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
     CONF_STT_MODE,
-    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -156,8 +145,6 @@ from .const import (
 )
 
 if TYPE_CHECKING:
-    from homeassistant.core import HomeAssistant
-
     from . import RadianceConfigEntry
 
 _SERVER_SECTION_MAP: dict[str, tuple[str, ...]] = {
@@ -225,14 +212,6 @@ _STT_SECTION_MAP: dict[str, tuple[str, ...]] = {
         CONF_DEBUG_LOG_RESPONSES,
     ),
 }
-
-_TARGET_KEYS: tuple[str, ...] = (
-    TargetKey.FLOOR_ID,
-    TargetKey.AREA_ID,
-    TargetKey.DEVICE_ID,
-    TargetKey.ENTITY_ID,
-    TargetKey.LABEL_ID,
-)
 
 STEP_USER_DATA_SCHEMA = probatio.Schema(
     {
@@ -538,72 +517,16 @@ def _stt_language_selector(
     return LanguageSelector()
 
 
-def _clean_target_dict(
-    raw: Any,
-    valid_ids: Mapping[str, set[str]] | None = None,
-    *,
-    allow_exclude: bool = True,
-) -> dict[str, Any]:
-    """Normalize a TargetSelector dict, stripping empty keys and optional stale IDs."""
-    if not isinstance(raw, Mapping):
-        return {}
-
-    cleaned: dict[str, Any] = {}
-    for key in _TARGET_KEYS:
-        val = raw.get(key)
-        raw_items: list[str]
-        if isinstance(val, str):
-            raw_items = [val]
-        elif isinstance(val, list):
-            raw_items = [item for item in val if isinstance(item, str)]
-        else:
-            raw_items = []
-
-        seen: set[str] = set()
-        items: list[str] = []
-        allowed = valid_ids.get(key) if valid_ids is not None else None
-        for item in raw_items:
-            stripped = item.strip()
-            if not stripped or stripped in seen:
-                continue
-            if allowed is not None and stripped not in allowed:
-                continue
-            seen.add(stripped)
-            items.append(stripped)
-        if items:
-            cleaned[key] = items
-
-    if allow_exclude and isinstance(raw.get(CONF_EXCLUDE), Mapping):
-        cleaned_exclude = _clean_target_dict(
-            raw[CONF_EXCLUDE], valid_ids, allow_exclude=False
+def _stt_keywords_selector() -> SelectSelector:
+    """Return a multi-chip custom-value selector for arbitrary STT keywords."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[],
+            multiple=True,
+            custom_value=True,
+            mode=SelectSelectorMode.DROPDOWN,
         )
-        if cleaned_exclude:
-            cleaned[CONF_EXCLUDE] = cleaned_exclude
-
-    return cleaned
-
-
-def _valid_target_id_sets(hass: HomeAssistant) -> dict[str, set[str]]:
-    """Return currently valid IDs per TargetKey for pruning stale target selections."""
-    return {
-        TargetKey.FLOOR_ID: {
-            f.floor_id for f in fr.async_get(hass).async_list_floors()
-        },
-        TargetKey.AREA_ID: {a.id for a in ar.async_get(hass).async_list_areas()},
-        TargetKey.DEVICE_ID: {d.id for d in dr.async_get(hass).devices},
-        TargetKey.ENTITY_ID: (
-            {s.entity_id for s in hass.states.async_all()}
-            | set(er.async_get(hass).entities.keys())
-        ),
-        TargetKey.LABEL_ID: {
-            lbl.label_id for lbl in lr.async_get(hass).async_list_labels()
-        },
-    }
-
-
-def _default_person_entity_ids(hass: HomeAssistant) -> list[str]:
-    """Return sorted person entity IDs for default STT keyword preseeding."""
-    return sorted(state.entity_id for state in hass.states.async_all("person"))
+    )
 
 
 def _image_size_selector() -> SelectSelector:
@@ -1802,23 +1725,24 @@ class RadianceSTTSubentryFlow(_BaseLLMSubentryFlow):
 
             raw_keywords = data.get(CONF_STT_KEYWORDS)
             if isinstance(raw_keywords, list):
-                cleaned_keywords = [
-                    cleaned
-                    for item in raw_keywords
-                    if isinstance(item, str) and (cleaned := item.strip())
-                ]
+                seen_kw: set[str] = set()
+                cleaned_keywords: list[str] = []
+                for item in raw_keywords:
+                    if not isinstance(item, str):
+                        continue
+                    cleaned = " ".join(item.split())
+                    if not cleaned:
+                        continue
+                    key = cleaned.casefold()
+                    if key not in seen_kw:
+                        seen_kw.add(key)
+                        cleaned_keywords.append(cleaned)
                 if cleaned_keywords:
                     data[CONF_STT_KEYWORDS] = cleaned_keywords
                 else:
                     data.pop(CONF_STT_KEYWORDS, None)
             elif raw_keywords is not None:
                 data.pop(CONF_STT_KEYWORDS, None)
-
-            cleaned_targets = _clean_target_dict(data.get(CONF_STT_PRESEED_TARGETS))
-            if cleaned_targets:
-                data[CONF_STT_PRESEED_TARGETS] = cleaned_targets
-            else:
-                data.pop(CONF_STT_PRESEED_TARGETS, None)
 
             if not errors:
                 return self._finish_subentry(self._title, data)
@@ -1838,19 +1762,6 @@ class RadianceSTTSubentryFlow(_BaseLLMSubentryFlow):
                 current.pop(CONF_LANGUAGE, None)
         elif current.get(CONF_STT_LANGUAGE_MODE) != STT_LANGUAGE_MODE_CUSTOM:
             current.pop(CONF_LANGUAGE, None)
-
-        valid_ids = _valid_target_id_sets(self.hass)
-        if self._is_new:
-            if person_ids := _default_person_entity_ids(self.hass):
-                current[CONF_STT_PRESEED_TARGETS] = {TargetKey.ENTITY_ID: person_ids}
-        elif CONF_STT_PRESEED_TARGETS in current:
-            cleaned_targets = _clean_target_dict(
-                current[CONF_STT_PRESEED_TARGETS], valid_ids
-            )
-            if cleaned_targets:
-                current[CONF_STT_PRESEED_TARGETS] = cleaned_targets
-            else:
-                current.pop(CONF_STT_PRESEED_TARGETS, None)
 
         language_selector = _stt_language_selector(self._models, selected_model)
         # If reconfigure has a saved language outside the model's narrowed list,
@@ -1905,10 +1816,7 @@ class RadianceSTTSubentryFlow(_BaseLLMSubentryFlow):
                 },
                 visible={"field": CONF_STT_MODE, "value": STT_MODE_CHAT},
             ): TemplateSelector(),
-            probatio.Optional(CONF_STT_KEYWORDS): TextSelector(
-                TextSelectorConfig(multiple=True, type=TextSelectorType.TEXT)
-            ),
-            probatio.Optional(CONF_STT_PRESEED_TARGETS): TargetSelector(),
+            probatio.Optional(CONF_STT_KEYWORDS): _stt_keywords_selector(),
             data_entry_flow.Required(
                 SECTION_MODEL_SETTINGS,
                 visible={"field": CONF_STT_MODE, "value": STT_MODE_CHAT},

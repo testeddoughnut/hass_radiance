@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import logging
 import time
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components import stt
-from homeassistant.const import CONF_EXCLUDE, TargetKey
 from homeassistant.exceptions import HomeAssistantError, TemplateError
-from homeassistant.helpers import (
-    area_registry as ar,
-    device_registry as dr,
-    entity_registry as er,
-    floor_registry as fr,
-    intent,
-    template,
-)
+from homeassistant.helpers import template
 from homeassistant.util import language as language_util
 from jinja2 import (
     Environment as JinjaEnvironment,
@@ -37,7 +28,6 @@ from .const import (
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
     CONF_STT_MODE,
-    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -67,10 +57,10 @@ from .entity import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterable
 
     from homeassistant.config_entries import ConfigSubentry
-    from homeassistant.core import HomeAssistant, State
+    from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
     from . import RadianceConfigEntry
@@ -187,37 +177,6 @@ def _template_uses_variable(raw: str, name: str) -> bool:
     except TemplateSyntaxError:
         return False
     return name in jinja_meta.find_undeclared_variables(ast)
-
-
-def _entity_names(
-    hass: HomeAssistant, state: State, entry: er.RegistryEntry | None
-) -> list[str]:
-    """Return non-empty spoken names and aliases for an entity."""
-    names = [
-        cleaned
-        for raw in intent.async_get_entity_aliases(
-            hass, entry, state=state, allow_empty=False
-        )
-        if (cleaned := " ".join(raw.split()))
-    ]
-    if not names and (fallback := " ".join(state.name.split())):
-        names.append(fallback)
-    return names
-
-
-def _extract_target_ids(mapping: Mapping[str, Any], key: str) -> set[str]:
-    """Extract a set of non-empty string IDs from a target selection key."""
-    val = mapping.get(key)
-    if isinstance(val, str):
-        stripped = val.strip()
-        return {stripped} if stripped else set()
-    if isinstance(val, list):
-        return {
-            stripped
-            for item in val
-            if isinstance(item, str) and (stripped := item.strip())
-        }
-    return set()
 
 
 async def async_setup_entry(
@@ -365,127 +324,24 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         text = str(rendered).strip()
         return text or None, uses_keywords
 
-    def _resolve_keywords_with_counts(self) -> tuple[list[str] | None, int, int]:
-        """Resolve deduplicated keywords and return (keywords, custom_count, preseeded_count)."""
+    def _resolve_keywords(self) -> list[str] | None:
+        """Resolve deduplicated keywords configured on the subentry."""
+        raw = self.subentry.data.get(CONF_STT_KEYWORDS)
+        if not isinstance(raw, list):
+            return None
         seen: set[str] = set()
         keywords: list[str] = []
-
-        def _add(raw_name: str) -> None:
-            cleaned = " ".join(raw_name.split())
+        for part in raw:
+            if not isinstance(part, str):
+                continue
+            cleaned = " ".join(part.split())
             if not cleaned:
-                return
+                continue
             key = cleaned.casefold()
             if key not in seen:
                 seen.add(key)
                 keywords.append(cleaned)
-
-        raw = self.subentry.data.get(CONF_STT_KEYWORDS)
-        if isinstance(raw, list):
-            for part in raw:
-                if isinstance(part, str):
-                    _add(part)
-        custom_count = len(keywords)
-
-        raw_targets = self.subentry.data.get(CONF_STT_PRESEED_TARGETS)
-        if isinstance(raw_targets, Mapping):
-            self._add_target_keywords(raw_targets, _add)
-        preseeded_count = len(keywords) - custom_count
-
-        return keywords or None, custom_count, preseeded_count
-
-    def _resolve_keywords(self) -> list[str] | None:
-        keywords, _, _ = self._resolve_keywords_with_counts()
-        return keywords
-
-    def _add_target_keywords(
-        self,
-        raw_targets: Mapping[str, Any],
-        add_keyword: Callable[[str], None],
-    ) -> None:
-        """Resolve names and aliases from a TargetSelector selection."""
-        floor_ids = _extract_target_ids(raw_targets, TargetKey.FLOOR_ID)
-        area_ids = _extract_target_ids(raw_targets, TargetKey.AREA_ID)
-        device_ids = _extract_target_ids(raw_targets, TargetKey.DEVICE_ID)
-        entity_ids = _extract_target_ids(raw_targets, TargetKey.ENTITY_ID)
-        label_ids = _extract_target_ids(raw_targets, TargetKey.LABEL_ID)
-
-        raw_exclude = raw_targets.get(CONF_EXCLUDE)
-        ex_floors: set[str] = set()
-        ex_areas: set[str] = set()
-        ex_devices: set[str] = set()
-        ex_entities: set[str] = set()
-        ex_labels: set[str] = set()
-        if isinstance(raw_exclude, Mapping):
-            ex_floors = _extract_target_ids(raw_exclude, TargetKey.FLOOR_ID)
-            ex_areas = _extract_target_ids(raw_exclude, TargetKey.AREA_ID)
-            ex_devices = _extract_target_ids(raw_exclude, TargetKey.DEVICE_ID)
-            ex_entities = _extract_target_ids(raw_exclude, TargetKey.ENTITY_ID)
-            ex_labels = _extract_target_ids(raw_exclude, TargetKey.LABEL_ID)
-
-        if label_ids or ex_labels:
-            ent_reg = er.async_get(self.hass)
-            dev_reg = dr.async_get(self.hass)
-            area_reg = ar.async_get(self.hass)
-            for label_id in label_ids - ex_labels:
-                for ent_entry in ent_reg.entities.get_entries_for_label(label_id):
-                    if ent_entry.disabled_by is None and ent_entry.hidden_by is None:
-                        entity_ids.add(ent_entry.entity_id)
-                for dev_entry in dr.async_entries_for_label(dev_reg, label_id):
-                    if dev_entry.disabled_by is None:
-                        device_ids.add(dev_entry.id)
-                for area_entry in area_reg.areas.get_areas_for_label(label_id):
-                    area_ids.add(area_entry.id)
-            for label_id in ex_labels:
-                for ent_entry in ent_reg.entities.get_entries_for_label(label_id):
-                    ex_entities.add(ent_entry.entity_id)
-                for dev_entry in dr.async_entries_for_label(dev_reg, label_id):
-                    ex_devices.add(dev_entry.id)
-                for area_entry in area_reg.areas.get_areas_for_label(label_id):
-                    ex_areas.add(area_entry.id)
-
-        floor_ids -= ex_floors
-        area_ids -= ex_areas
-        device_ids -= ex_devices
-        entity_ids -= ex_entities
-
-        if floor_ids:
-            floor_reg = fr.async_get(self.hass)
-            for floor_id in sorted(floor_ids):
-                if (floor := floor_reg.async_get_floor(floor_id)) is None:
-                    continue
-                add_keyword(floor.name)
-                for alias in sorted(floor.aliases):
-                    add_keyword(alias)
-
-        if area_ids:
-            area_reg = ar.async_get(self.hass)
-            for area_id in sorted(area_ids):
-                if (area := area_reg.async_get_area(area_id)) is None:
-                    continue
-                add_keyword(area.name)
-                for alias in sorted(area.aliases):
-                    add_keyword(alias)
-
-        if device_ids:
-            dev_reg = dr.async_get(self.hass)
-            for device_id in sorted(device_ids):
-                if (device := dev_reg.async_get(device_id)) is None:
-                    continue
-                if dev_name := (device.name_by_user or device.name):
-                    add_keyword(dev_name)
-
-        if entity_ids:
-            ent_reg = er.async_get(self.hass)
-            for entity_id in sorted(entity_ids):
-                entry = ent_reg.async_get(entity_id)
-                if (state := self.hass.states.get(entity_id)) is not None:
-                    for name in _entity_names(self.hass, state, entry):
-                        add_keyword(name)
-                elif entry is not None:
-                    if fallback_name := (entry.name or entry.original_name):
-                        add_keyword(fallback_name)
-                    for alias in sorted(a for a in entry.aliases if isinstance(a, str)):
-                        add_keyword(alias)
+        return keywords or None
 
     @staticmethod
     def _combine_context_prompt(
@@ -688,9 +544,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         started = time.perf_counter()
 
         try:
-            keywords, custom_kw_count, preseeded_kw_count = (
-                self._resolve_keywords_with_counts()
-            )
+            keywords = self._resolve_keywords()
             prompt, uses_keywords = self._resolve_prompt(keywords)
             combined_prompt = self._combine_context_prompt(
                 prompt, keywords, prompt_uses_keywords=uses_keywords
@@ -699,8 +553,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             if LOGGER.isEnabledFor(logging.DEBUG):
                 LOGGER.debug(
                     "Radiance realtime STT request for %s (model=%s, sample_rate=%d, "
-                    "language=%s, delay=%s, prompt_chars=%d, keywords=%d "
-                    "[custom=%d, preseeded=%d], prompt_uses_keywords=%s)",
+                    "language=%s, delay=%s, prompt_chars=%d, keywords=%d, "
+                    "prompt_uses_keywords=%s)",
                     self.entity_id,
                     self.model_id,
                     metadata.sample_rate.value,
@@ -708,8 +562,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                     delay,
                     len(combined_prompt) if combined_prompt else 0,
                     len(keywords) if keywords else 0,
-                    custom_kw_count,
-                    preseeded_kw_count,
                     uses_keywords,
                 )
                 if self._debug_log_prompts:
@@ -813,9 +665,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             )
 
         try:
-            keywords, custom_kw_count, preseeded_kw_count = (
-                self._resolve_keywords_with_counts()
-            )
+            keywords = self._resolve_keywords()
             prompt, uses_keywords = self._resolve_prompt(keywords)
             combined_prompt = self._combine_context_prompt(
                 prompt, keywords, prompt_uses_keywords=uses_keywords
@@ -824,8 +674,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
             if LOGGER.isEnabledFor(logging.DEBUG):
                 LOGGER.debug(
                     "Radiance batch STT request for %s (model=%s, bytes=%d, "
-                    "content_type=%s, language=%s, prompt_chars=%d, keywords=%d "
-                    "[custom=%d, preseeded=%d], prompt_uses_keywords=%s)",
+                    "content_type=%s, language=%s, prompt_chars=%d, keywords=%d, "
+                    "prompt_uses_keywords=%s)",
                     self.entity_id,
                     self.model_id,
                     len(upload_bytes),
@@ -833,8 +683,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                     language,
                     len(combined_prompt) if combined_prompt else 0,
                     len(keywords) if keywords else 0,
-                    custom_kw_count,
-                    preseeded_kw_count,
                     uses_keywords,
                 )
                 if self._debug_log_prompts:
@@ -900,9 +748,7 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
         max_tokens = self._resolve_chat_max_tokens()
 
         try:
-            keywords, custom_kw_count, preseeded_kw_count = (
-                self._resolve_keywords_with_counts()
-            )
+            keywords = self._resolve_keywords()
             system_prompt, uses_keywords = self._resolve_chat_system_prompt(
                 keywords, language=metadata.language
             )
@@ -916,8 +762,8 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                 req_params.update(thinking_params)
                 LOGGER.debug(
                     "Radiance chat STT request for %s (model=%s, bytes=%d, "
-                    "audio_format=%s, prefix_hash=%s, prompt_chars=%d, keywords=%d "
-                    "[custom=%d, preseeded=%d], prompt_uses_keywords=%s, params=%s)",
+                    "audio_format=%s, prefix_hash=%s, prompt_chars=%d, keywords=%d, "
+                    "prompt_uses_keywords=%s, params=%s)",
                     self.entity_id,
                     self.model_id,
                     len(upload_bytes),
@@ -925,8 +771,6 @@ class RadianceSTTEntity(stt.SpeechToTextEntity, RadiancePrewarmEntity):
                     prefix_hash,
                     len(system_prompt),
                     len(keywords) if keywords else 0,
-                    custom_kw_count,
-                    preseeded_kw_count,
                     uses_keywords,
                     req_params,
                 )

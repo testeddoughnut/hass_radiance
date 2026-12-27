@@ -140,7 +140,6 @@ DEFAULT_STT_CHAT_TEMPERATURE: Final = 0.0
 DEFAULT_STT_CHAT_MAX_TOKENS: Final = 512
 CONF_STT_KEYWORDS: Final = "keywords"
 CONF_STT_DELAY: Final = "delay"
-CONF_STT_PRESEED_TARGETS: Final = "preseed_targets"
 DEFAULT_STT_DELAY: Final = "medium"
 STT_DELAY_OPTIONS: Final[tuple[str, ...]] = (
     "minimal",

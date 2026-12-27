@@ -8,23 +8,14 @@ import string
 from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
-from homeassistant.components import conversation
-from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
-from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT, TargetKey
+from homeassistant.const import CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
 from homeassistant.data_entry_flow import FlowResultType, section
-from homeassistant.helpers import (
-    area_registry as ar,
-    entity_registry as er,
-    floor_registry as fr,
-    llm,
-)
+from homeassistant.helpers import llm
 from homeassistant.helpers.selector import (
     LanguageSelector,
     SelectSelector,
     SelectSelectorMode,
-    TargetSelector,
     TemplateSelector,
-    TextSelector,
 )
 
 from custom_components.radiance.client import ModelCard
@@ -59,7 +50,6 @@ from custom_components.radiance.const import (
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
     CONF_STT_MODE,
-    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -488,17 +478,7 @@ async def test_subentry_flows_all_five_types(
     assert tts_res["data"][CONF_STREAMING] is True
     await hass.async_block_till_done()
 
-    # STT subentry (2-step: init -> options; LanguageSelector, TemplateSelector, TargetSelector)
-    floor_up = fr.async_get(hass).async_create("Upstairs")
-    area_kitchen = ar.async_get(hass).async_create("Kitchen")
-    ent_reg = er.async_get(hass)
-    lamp = ent_reg.async_get_or_create(
-        "light", "test", "lamp_cf", suggested_object_id="lamp_cf", original_name="Lamp"
-    )
-    hass.states.async_set(lamp.entity_id, "off", {"friendly_name": "Lamp"})
-    async_expose_entity(hass, conversation.DOMAIN, lamp.entity_id, True)
-    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
-
+    # STT subentry (2-step: init -> options; LanguageSelector, TemplateSelector, SelectSelector chips)
     stt_flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={"source": config_entries.SOURCE_USER},
@@ -527,18 +507,18 @@ async def test_subentry_flows_all_five_types(
     assert isinstance(stt_fields[CONF_LANGUAGE], LanguageSelector)
     assert isinstance(stt_fields[CONF_STT_PROMPT], TemplateSelector)
     assert isinstance(stt_fields[CONF_STT_CHAT_PROMPT], TemplateSelector)
-    assert isinstance(stt_fields[CONF_STT_KEYWORDS], TextSelector)
+    assert isinstance(stt_fields[CONF_STT_KEYWORDS], SelectSelector)
+    assert stt_fields[CONF_STT_KEYWORDS].config["options"] == []
     assert stt_fields[CONF_STT_KEYWORDS].config["multiple"] is True
-    assert isinstance(stt_fields[CONF_STT_PRESEED_TARGETS], TargetSelector)
+    assert stt_fields[CONF_STT_KEYWORDS].config["custom_value"] is True
+    assert stt_fields[CONF_STT_KEYWORDS].config["mode"] == SelectSelectorMode.DROPDOWN
 
-    # New STT subentry defaults preseed_targets to person entities only
+    # New STT subentry leaves keywords purely manual (empty by default)
     stt_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
         for k in stt_opts["data_schema"].schema
     }
-    assert stt_suggested[CONF_STT_PRESEED_TARGETS] == {
-        "suggested_value": {TargetKey.ENTITY_ID: ["person.kathryn"]}
-    }
+    assert stt_suggested[CONF_STT_KEYWORDS] is None
 
     # Selecting custom language mode without a language shows validation error
     stt_err = await hass.config_entries.subentries.async_configure(
@@ -562,12 +542,13 @@ async def test_subentry_flows_all_five_types(
             CONF_STT_DELAY: "low",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_AUTO,
             CONF_STT_PROMPT: "Smart home",
-            CONF_STT_KEYWORDS: ["  kitchen ", "", "bedroom"],
-            CONF_STT_PRESEED_TARGETS: {
-                TargetKey.FLOOR_ID: [floor_up.floor_id],
-                TargetKey.AREA_ID: [area_kitchen.id],
-                TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
-            },
+            CONF_STT_KEYWORDS: [
+                "  kitchen ",
+                "",
+                "bedroom",
+                "KITCHEN",
+                "living   room",
+            ],
             SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED},
             SECTION_DEBUG_LOGGING: {},
         },
@@ -576,12 +557,7 @@ async def test_subentry_flows_all_five_types(
     assert stt_res["data"][CONF_STT_MODE] == STT_MODE_REALTIME
     assert stt_res["data"][CONF_STT_LANGUAGE_MODE] == STT_LANGUAGE_MODE_AUTO
     assert CONF_LANGUAGE not in stt_res["data"]
-    assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom"]
-    assert stt_res["data"][CONF_STT_PRESEED_TARGETS] == {
-        TargetKey.FLOOR_ID: [floor_up.floor_id],
-        TargetKey.AREA_ID: [area_kitchen.id],
-        TargetKey.ENTITY_ID: ["person.kathryn", lamp.entity_id],
-    }
+    assert stt_res["data"][CONF_STT_KEYWORDS] == ["kitchen", "bedroom", "living room"]
     assert stt_res["data"][CONF_PREWARM_MODE] == PREWARM_MODE_WHEN_LOADED
     await hass.async_block_till_done()
 
@@ -826,14 +802,10 @@ async def test_field_visibility_strips_hidden_dependent_fields(
     assert CONF_TEMPERATURE not in stt_res["data"]
 
 
-async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
+async def test_stt_reconfigure_preserves_and_clears_keywords(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
-    """Reconfiguring STT prunes stale target IDs and allows clearing targets."""
-    floor_main = fr.async_get(hass).async_create("Main")
-    area_office = ar.async_get(hass).async_create("Office")
-    hass.states.async_set("person.david", "home", {"friendly_name": "David"})
-
+    """Reconfiguring STT preserves saved keywords/language and allows clearing keywords."""
     entry = await setup_radiance_entry(
         hass,
         mock_radiance,
@@ -846,11 +818,7 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
                     CONF_MODEL: "qwen3-asr",
                     CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
                     CONF_LANGUAGE: "en",
-                    CONF_STT_PRESEED_TARGETS: {
-                        TargetKey.FLOOR_ID: [floor_main.floor_id, "deleted_floor"],
-                        TargetKey.AREA_ID: [area_office.id],
-                        TargetKey.ENTITY_ID: ["person.david", "person.deleted"],
-                    },
+                    CONF_STT_KEYWORDS: ["Bob", "Sonos"],
                 },
             )
         ],
@@ -887,20 +855,13 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     assert lang_mode_key.description == {"suggested_value": STT_LANGUAGE_MODE_CUSTOM}
     assert lang_key.description == {"suggested_value": "en"}
 
-    # Stale floor/person IDs were pruned from TargetSelector suggested_value
     opt_suggested = {
         getattr(k, "schema", k): getattr(k, "description", None)
         for k in reconf["data_schema"].schema
     }
-    assert opt_suggested[CONF_STT_PRESEED_TARGETS] == {
-        "suggested_value": {
-            TargetKey.FLOOR_ID: [floor_main.floor_id],
-            TargetKey.AREA_ID: [area_office.id],
-            TargetKey.ENTITY_ID: ["person.david"],
-        }
-    }
+    assert opt_suggested[CONF_STT_KEYWORDS] == {"suggested_value": ["Bob", "Sonos"]}
 
-    # Submitting with empty targets clears preseed_targets
+    # Submitting with empty keywords clears keywords from stored subentry data
     cleared = await hass.config_entries.subentries.async_configure(
         reconf["flow_id"],
         {
@@ -908,7 +869,7 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
             CONF_STT_DELAY: "low",
             CONF_STT_LANGUAGE_MODE: STT_LANGUAGE_MODE_CUSTOM,
             CONF_LANGUAGE: "en",
-            CONF_STT_PRESEED_TARGETS: {},
+            CONF_STT_KEYWORDS: [],
             SECTION_ADVANCED_SETTINGS: {CONF_PREWARM_MODE: PREWARM_MODE_OFF},
             SECTION_DEBUG_LOGGING: {},
         },
@@ -917,9 +878,9 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
     assert cleared["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     updated_data = entry.subentries[subentry_id].data
-    assert CONF_STT_PRESEED_TARGETS not in updated_data
+    assert CONF_STT_KEYWORDS not in updated_data
 
-    # Reopening reconfigure after clearing stays empty (does not re-add persons)
+    # Reopening reconfigure after clearing stays empty
     reconf_empty_init = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_STT),
         context={
@@ -936,7 +897,7 @@ async def test_stt_reconfigure_prunes_stale_target_ids_and_clears(
         getattr(k, "schema", k): getattr(k, "description", None)
         for k in reconf_empty["data_schema"].schema
     }
-    assert opt_suggested_2[CONF_STT_PRESEED_TARGETS] is None
+    assert opt_suggested_2[CONF_STT_KEYWORDS] is None
 
 
 async def test_subentry_debug_logging_sections_and_reconfigure(

@@ -26,7 +26,7 @@ custom_components/radiance/
 ├── conversation.py      # Streaming ConversationEntity + follow-up toggle + satellite pre-warming
 ├── ai_task.py           # RadianceAITaskEntity (data/JSON/image/prewarm) & RadianceEvaluationEntity (/v1/systemone)
 ├── tts.py               # Streaming WS (/v1/audio/speech/stream) + batch HTTP TTS entity (Jinja instructions)
-├── stt.py               # Streaming WS (/v1/realtime), batch HTTP, & multimodal chat LLM STT (Jinja prompt, TargetSelector preseed, prewarm)
+├── stt.py               # Streaming WS (/v1/realtime), batch HTTP, & multimodal chat LLM STT (Jinja prompt, keywords, prewarm)
 ├── binary_sensor.py     # Server health + per-subentry diagnostic cache_warmed binary sensor
 ├── sensor.py            # Server, per-model state, and per-GPU (VRAM/busy/temp/power) sensors
 ├── icons.json           # MDI icons for entities, warm_cache service, and config flow sections
@@ -135,8 +135,7 @@ Always ensure `pytest`, `ruff check`, `ruff format --check`, and `mypy custom_co
 - **Consistent selectors**:
   - Use `TemplateSelector()` for all Jinja-rendered prompt/instruction fields (`conversation.prompt`, `tts.instructions`, `stt.prompt`). For `tts.instructions`, include `CONF_INSTRUCTIONS` in `SUPPORTED_OPTIONS` and render it into `default_options` so dynamic template output participates in HA's TTS cache key and allows per-call overrides.
   - Use `SelectSelector` with `multiple=True` and `mode=SelectSelectorMode.DROPDOWN` for `CONF_LLM_HASS_API`, tagging admin-only APIs with `f"{api.name} (Admin)" if api.requires_admin else api.name`, pruning stale API IDs on reconfigure, and clarifying in `data_description` that **Home Assistant (Admin)** only works for administrators (not voice assistant devices).
-  - Use `TextSelector(TextSelectorConfig(multiple=True, type=TextSelectorType.TEXT))` for multi-item lists (`CONF_STT_KEYWORDS`, stored as `list[str]`).
-  - Use `TargetSelector()` for `CONF_STT_PRESEED_TARGETS` (resolving selected floors, areas, devices, entities, and labels with exclusions, skipping disabled/hidden entries during label expansion and pruning stale IDs on reconfigure).
+  - Use `SelectSelector` with `options=[]`, `multiple=True`, `custom_value=True`, and `mode=SelectSelectorMode.DROPDOWN` for arbitrary multi-item chip lists (`CONF_STT_KEYWORDS`, stored as `list[str]`).
   - Use `LanguageSelector` for `CONF_LANGUAGE` in STT (narrowed to model-reported `audio_transcription_languages` when known).
   - Use `NumberSelectorMode.BOX` for numeric inputs so optional fields remain cleanly blankable.
   - Use `translation_key` with top-level `"selector"` entries in `strings.json` / `translations/en.json` for all fixed enum dropdowns (never hardcode English labels or expose raw lowercase slugs like `"xhigh"`).

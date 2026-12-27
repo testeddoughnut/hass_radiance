@@ -10,14 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import stt
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.const import ATTR_ENTITY_ID, CONF_EXCLUDE, TargetKey
-from homeassistant.helpers import (
-    area_registry as ar,
-    device_registry as dr,
-    entity_registry as er,
-    floor_registry as fr,
-    label_registry as lr,
-)
+from homeassistant.const import ATTR_ENTITY_ID
 
 from custom_components.radiance.const import (
     CONF_DEBUG_LOG_PROMPTS,
@@ -34,7 +27,6 @@ from custom_components.radiance.const import (
     CONF_STT_KEYWORDS,
     CONF_STT_LANGUAGE_MODE,
     CONF_STT_MODE,
-    CONF_STT_PRESEED_TARGETS,
     CONF_STT_PROMPT,
     CONF_TEMPERATURE,
     CONF_THINKING_MODE,
@@ -225,112 +217,33 @@ async def test_stt_batch_fallback(
     assert mock_radiance.transcription_requests[0]["file"][1][:4] == b"RIFF"
 
 
-async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclude(
+async def test_stt_keyword_normalization_and_case_insensitive_dedup(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
-    """TargetSelector preseed resolves floors, areas, devices, entities, labels, and excludes."""
-    floor_reg = fr.async_get(hass)
-    upstairs = floor_reg.async_create("Upstairs", aliases={"Second Floor"})
-    floor_reg.async_create("Basement")
-
-    area_reg = ar.async_get(hass)
-    living = area_reg.async_create("Living Room", aliases={"Front Room"})
-    patio = area_reg.async_create("Patio")
-    area_reg.async_create("Garage")
-
-    label_reg = lr.async_get(hass)
-    voice_label = label_reg.async_create("Voice Vocabulary")
-    area_reg.async_update(patio.id, labels={voice_label.label_id})
-
-    ent_reg = er.async_get(hass)
-    lamp_entry = ent_reg.async_get_or_create(
-        "light",
-        "test",
-        "target_lamp",
-        suggested_object_id="target_lamp",
-        original_name="Dining Sconce",
-    )
-    ent_reg.async_update_entity(
-        lamp_entry.entity_id,
-        aliases=[er.COMPUTED_NAME, "Table Lamp"],
-        labels={voice_label.label_id},
-    )
-    hass.states.async_set(
-        lamp_entry.entity_id, "off", {"friendly_name": "Dining Sconce"}
-    )
-
-    excluded_entry = ent_reg.async_get_or_create(
-        "switch",
-        "test",
-        "target_excluded",
-        suggested_object_id="target_excluded",
-        original_name="Hidden Pump",
-    )
-    ent_reg.async_update_entity(excluded_entry.entity_id, labels={voice_label.label_id})
-    hass.states.async_set(
-        excluded_entry.entity_id, "off", {"friendly_name": "Hidden Pump"}
-    )
-
-    disabled_entry = ent_reg.async_get_or_create(
-        "sensor",
-        "test",
-        "target_disabled",
-        suggested_object_id="target_disabled",
-        original_name="Disabled Diagnostic",
-        disabled_by=er.RegistryEntryDisabler.USER,
-    )
-    ent_reg.async_update_entity(disabled_entry.entity_id, labels={voice_label.label_id})
-
-    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
-    hass.states.async_set("person.unselected", "home", {"friendly_name": "Unselected"})
-
+    """STT normalizes whitespace and deduplicates configured keywords case-insensitively."""
     subentries = [
         ConfigSubentryData(
             subentry_type=SUBENTRY_STT,
-            title="Target Seeded ASR",
+            title="Deduped ASR",
             unique_id=None,
             data={
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: "Household prompt.",
-                CONF_STT_KEYWORDS: ["living room", "Radiance"],
-                CONF_STT_PRESEED_TARGETS: {
-                    TargetKey.FLOOR_ID: [upstairs.floor_id],
-                    TargetKey.AREA_ID: [living.id],
-                    TargetKey.ENTITY_ID: ["person.kathryn"],
-                    TargetKey.LABEL_ID: [voice_label.label_id],
-                    CONF_EXCLUDE: {
-                        TargetKey.ENTITY_ID: [excluded_entry.entity_id],
-                    },
-                },
+                CONF_STT_KEYWORDS: [
+                    "  living   room ",
+                    "Radiance",
+                    "LIVING ROOM",
+                    "   ",
+                    "Alice",
+                ],
                 CONF_STT_DELAY: "low",
             },
         )
     ]
-    entry = await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
+    await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
 
-    # Also test device name resolution (enabled included, disabled excluded)
-    dev_reg = dr.async_get(hass)
-    sonos_dev = dev_reg.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={("test", "sonos_arc")},
-        name="Sonos Arc",
-    )
-    dev_reg.async_update_device(
-        sonos_dev.id, name_by_user="Living Room Soundbar", labels={voice_label.label_id}
-    )
-    disabled_dev = dev_reg.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={("test", "old_hub")},
-        name="Disabled Hub",
-    )
-    dev_reg.async_update_device(
-        disabled_dev.id,
-        disabled_by=dr.DeviceEntryDisabler.USER,
-        labels={voice_label.label_id},
-    )
-
-    entity = stt.async_get_speech_to_text_entity(hass, "stt.target_seeded_asr")
+    entity = stt.async_get_speech_to_text_entity(hass, "stt.deduped_asr")
     assert entity is not None
 
     async def mic_stream() -> AsyncGenerator[bytes]:
@@ -348,38 +261,12 @@ async def test_stt_target_preseed_floors_areas_devices_entities_labels_and_exclu
         "transcription"
     ]
     assert "keywords" not in tr_cfg
-    prompt_lines = tr_cfg["prompt"].splitlines()
-    assert prompt_lines[0] == "Household prompt."
-    kws = prompt_lines[1:]
-    assert kws[:2] == ["living room", "Radiance"]
-    assert "Living Room" not in kws  # case-insensitive dedup with manual keyword
-    assert "Upstairs" in kws
-    assert "Second Floor" in kws
-    assert "Basement" not in kws
-    assert "Front Room" in kws
-    assert "Patio" in kws  # resolved via label
-    assert "Garage" not in kws
-    assert "Living Room Soundbar" in kws  # resolved via labeled device
-    assert "Kathryn" in kws
-    assert "Unselected" not in kws
-    assert "Dining Sconce" in kws  # resolved via labeled entity
-    assert "Table Lamp" in kws
-    assert "Hidden Pump" not in kws  # removed via exclude
-    assert "Disabled Diagnostic" not in kws  # disabled entity skipped
-    assert "Disabled Hub" not in kws  # disabled device skipped
-
-    # Dynamic rename/alias update is picked up on the next call automatically
-    area_reg.async_update(living.id, aliases={"Front Room", "Parlor"})
-    _ = [
-        item
-        async for item in entity.internal_async_process_audio_stream_with_progress(
-            _pcm_metadata(), mic_stream()
-        )
+    assert tr_cfg["prompt"].splitlines() == [
+        "Household prompt.",
+        "living room",
+        "Radiance",
+        "Alice",
     ]
-    tr_cfg_2 = mock_radiance.realtime_updates[1]["session"]["audio"]["input"][
-        "transcription"
-    ]
-    assert "Parlor" in tr_cfg_2["prompt"].splitlines()[1:]
 
 
 async def test_stt_realtime_default_delay_and_keywords_only_prompt(
@@ -450,11 +337,10 @@ async def test_stt_realtime_default_delay_and_keywords_only_prompt(
     )
 
 
-async def test_stt_batch_merges_prompt_and_preseeded_keywords(
+async def test_stt_batch_merges_prompt_and_keywords(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
-    """Batch HTTP STT appends keywords/preseeds after the custom prompt."""
-    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+    """Batch HTTP STT appends configured keywords after the custom prompt."""
     subentries = [
         ConfigSubentryData(
             subentry_type=SUBENTRY_STT,
@@ -464,8 +350,7 @@ async def test_stt_batch_merges_prompt_and_preseeded_keywords(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: False,
                 CONF_STT_PROMPT: "Household voice commands",
-                CONF_STT_KEYWORDS: ["Sonos"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.kathryn"]},
+                CONF_STT_KEYWORDS: ["Sonos", "Alice"],
             },
         )
     ]
@@ -483,7 +368,7 @@ async def test_stt_batch_merges_prompt_and_preseeded_keywords(
     assert result.result is stt.SpeechResultState.SUCCESS
     assert (
         mock_radiance.transcription_requests[0]["prompt"]
-        == "Household voice commands\nSonos\nKathryn"
+        == "Household voice commands\nSonos\nAlice"
     )
 
 
@@ -516,7 +401,7 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
             "restores": 0,
         }
     )
-    hass.states.async_set("person.kathryn", "home", {"friendly_name": "Kathryn"})
+    hass.states.async_set("input_text.guest", "Alice")
 
     subentries = [
         ConfigSubentryData(
@@ -525,11 +410,8 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
             unique_id=None,
             data={
                 CONF_MODEL: "qwen3-asr",
-                CONF_STT_PROMPT: "Smart home",
+                CONF_STT_PROMPT: "Smart home\n{{ states('input_text.guest') }}",
                 CONF_STT_KEYWORDS: ["Sonos"],
-                CONF_STT_PRESEED_TARGETS: {
-                    TargetKey.ENTITY_ID: ["person.kathryn", "person.siobhan"]
-                },
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
         ),
@@ -552,7 +434,7 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
     assert warm_body["model"] == "qwen3-asr"
     assert warm_body["priority"] == -1
     assert warm_body["max_tokens"] == 1
-    assert warm_body["messages"][0]["content"] == "Smart home\nSonos\nKathryn"
+    assert warm_body["messages"][0]["content"] == "Smart home\nAlice\nSonos"
 
     warm_state = hass.states.get("stt.warm_asr")
     assert warm_state is not None
@@ -566,15 +448,15 @@ async def test_stt_prefix_cache_prewarm_and_skip_non_chat_asr(
     assert cohere_bs is not None
     assert cohere_bs.state == "off"
 
-    # Adding a new person changes the rendered context digest -> next warm re-warms
+    # Changing rendered template output changes the context digest -> next warm re-warms
     warm_entity = entry.runtime_data.warmable_entities["stt.warm_asr"]
     assert await warm_entity.async_warm_cache(force=False) is False
 
-    hass.states.async_set("person.siobhan", "home", {"friendly_name": "Siobhan"})
+    hass.states.async_set("input_text.guest", "Bob")
     assert await warm_entity.async_warm_cache(force=False) is True
     assert (
         mock_radiance.chat_requests[-1][0]["messages"][0]["content"]
-        == "Smart home\nSonos\nKathryn\nSiobhan"
+        == "Smart home\nBob\nSonos"
     )
 
     # Manual radiance.warm_cache service works on STT entities
@@ -632,7 +514,6 @@ async def test_stt_jinja_prompt_keywords_variable(
     hass: HomeAssistant, mock_radiance: MockRadianceServer
 ) -> None:
     """Templates referencing `keywords` control formatting across realtime, batch, and prewarm."""
-    hass.states.async_set("person.alice", "home", {"friendly_name": "Alice Smith"})
     tpl = "{% if keywords %}Vocabulary: {{ keywords | join(', ') }}.{% endif %}"
     subentries = [
         ConfigSubentryData(
@@ -643,8 +524,7 @@ async def test_stt_jinja_prompt_keywords_variable(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: tpl,
-                CONF_STT_KEYWORDS: ["Coolertron 3000"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_STT_KEYWORDS: ["Coolertron 3000", "Alice"],
                 CONF_PREWARM_MODE: PREWARM_MODE_WHEN_LOADED,
             },
         ),
@@ -656,8 +536,7 @@ async def test_stt_jinja_prompt_keywords_variable(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: False,
                 CONF_STT_PROMPT: tpl,
-                CONF_STT_KEYWORDS: ["Coolertron 3000"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_STT_KEYWORDS: ["Coolertron 3000", "Alice"],
             },
         ),
         ConfigSubentryData(
@@ -673,7 +552,7 @@ async def test_stt_jinja_prompt_keywords_variable(
     ]
     await setup_radiance_entry(hass, mock_radiance, subentries_data=subentries)
 
-    expected = "Vocabulary: Coolertron 3000, Alice Smith."
+    expected = "Vocabulary: Coolertron 3000, Alice."
     # Prewarm uses the exact same rendered template (no duplicate appended keywords)
     assert len(mock_radiance.chat_requests) == 1
     assert mock_radiance.chat_requests[0][0]["messages"][0]["content"] == expected
@@ -857,7 +736,6 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
     caplog: Any,
 ) -> None:
     """STT logs baseline counts/timing and respects debug_log_prompts / debug_log_responses."""
-    hass.states.async_set("person.alice", "home", {"friendly_name": "Alice Smith"})
     subentries = [
         ConfigSubentryData(
             subentry_type=SUBENTRY_STT,
@@ -867,8 +745,7 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: "QUIET_STT_PROMPT",
-                CONF_STT_KEYWORDS: ["Sonos"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_STT_KEYWORDS: ["Sonos", "Alice"],
             },
         ),
         ConfigSubentryData(
@@ -879,8 +756,7 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
                 CONF_MODEL: "qwen3-asr",
                 CONF_STREAMING: True,
                 CONF_STT_PROMPT: "VERBOSE_STT_PROMPT",
-                CONF_STT_KEYWORDS: ["Sonos"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.alice"]},
+                CONF_STT_KEYWORDS: ["Sonos", "Alice"],
                 CONF_DEBUG_LOG_PROMPTS: True,
                 CONF_DEBUG_LOG_RESPONSES: True,
             },
@@ -904,7 +780,7 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
         ]
         quiet_logs = caplog.text
         assert "Radiance realtime STT request for stt.quiet_rt_stt" in quiet_logs
-        assert "keywords=2 [custom=1, preseeded=1]" in quiet_logs
+        assert "keywords=2," in quiet_logs
         assert "QUIET_STT_PROMPT" not in quiet_logs
         assert "turn on the kitchen lights" not in quiet_logs
 
@@ -918,7 +794,7 @@ async def test_stt_debug_logging_baseline_and_opt_in_toggles(
             )
         ]
         verb_logs = caplog.text
-        assert "VERBOSE_STT_PROMPT\nSonos\nAlice Smith" in verb_logs
+        assert "VERBOSE_STT_PROMPT\nSonos\nAlice" in verb_logs
         assert "Radiance realtime STT transcript for stt.verbose_rt_stt" in verb_logs
         assert "turn on the kitchen lights" in verb_logs
 
@@ -962,7 +838,6 @@ async def test_stt_chat_mode_transcription_prompts_ogg_and_errors(
 ) -> None:
     """Chat STT sends vocab-before-instruction, user text anchor, WAV/OGG, and handles templates."""
     _add_multimodal_audio_model(mock_radiance)
-    hass.states.async_set("person.bob", "home", {"friendly_name": "Bob Jr."})
 
     subentries = [
         ConfigSubentryData(
@@ -972,8 +847,7 @@ async def test_stt_chat_mode_transcription_prompts_ogg_and_errors(
             data={
                 CONF_MODEL: "nemotron-3.5-bolt-e4b",
                 CONF_STT_MODE: STT_MODE_CHAT,
-                CONF_STT_KEYWORDS: ["Sonos"],
-                CONF_STT_PRESEED_TARGETS: {TargetKey.ENTITY_ID: ["person.bob"]},
+                CONF_STT_KEYWORDS: ["Sonos", "Bob Jr."],
             },
         ),
         ConfigSubentryData(
